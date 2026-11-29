@@ -39,6 +39,7 @@ public sealed partial class ShaderResourcePlan
     // them has needed so far (see ResourceMaterializer.FitSharedImageTables).
     internal int SharedImageCandidates;
     internal int SharedImageKeys;
+    internal bool[]? RuntimeFormattedBuffers;
     public uint UserDataBase => Graph.UserDataBase;
     public uint UserDataCount => Graph.UserDataCount;
     public MemoryAccessTable Memory => Graph.Memory;
