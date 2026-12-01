@@ -13,7 +13,9 @@ internal static partial class VulkanVideoPresenter
 
         bool IKernelWriteStream.OnStreamThread => OnCommandThread && !OnResolveWorker;
 
-        bool IKernelWriteStream.InCrossQueueOrderWindow => InAnyCrossQueueOrderWindow();
+        bool IKernelWriteStream.InCrossQueueOrderWindow =>
+            InAnyCrossQueueOrderWindow() ||
+            (_commandThreadQueueId >= 0 ? HasPendingPublications(_commandThreadQueueId) : _guestPublications.Count != 0);
 
         bool IKernelWriteStream.HasPendingPublication(ulong address, ulong size) => HasPendingMemoryPublication(address, size);
 

@@ -109,22 +109,35 @@ internal static unsafe partial class VulkanVideoPresenter
             return false;
         }
 
+        private bool HasPendingOrderDependency(int queueId) =>
+            InCrossQueueOrderWindow(queueId) || _guestPublications.HasQueue(queueId);
+
         // Test hook: runs between MustHoldForCrossQueueOrder's window check and its wake arm.
         internal Action? CrossQueueHoldCheckedForTest;
 
         public bool MustHoldForCrossQueueOrder(int queueId)
         {
-            if (!InCrossQueueOrderWindow(queueId)) return false;
+            SettleFlipDecision(queueId);
+            if (!HasPendingOrderDependency(queueId)) return false;
             CrossQueueHoldCheckedForTest?.Invoke();
-            // The foreign label is deferred, so its publication must wake this suspended queue. Check again after arming: a
-            // publication that completed the entry before the arm saw no armed wake, so holding then would never be woken.
+            // A pending publication on this queue or a foreign label it passed must publish first and wake
+            // this suspended queue. Check again after arming: a publication that completed before the arm
+            // saw no armed wake, so holding then would never be woken.
             Volatile.Write(ref _partialLabelReadBlocked, 1);
-            return InCrossQueueOrderWindow(queueId);
+            return HasPendingOrderDependency(queueId);
         }
 
         public bool TryDeferOrderedWrite(int queueId, ulong address, ReadOnlySpan<byte> source)
         {
-            if (!InCrossQueueOrderWindow(queueId)) return false;
+            if (source.IsEmpty) return false;
+            SettleFlipDecision(queueId);
+            if (!HasPendingOrderDependency(queueId)) return false;
+            if (_guestPublications.Count >= 1024)
+            {
+                if (OnCommandThread) _commandThread!.Run(() => _scheduler.Finish());
+                else _scheduler.Finish();
+                if (!HasPendingOrderDependency(queueId)) return false;
+            }
             var payload = source.ToArray();
             var entry = _guestPublications.AddWrite(queueId, address, (ulong)source.Length, payload);
             try
@@ -140,16 +153,30 @@ internal static unsafe partial class VulkanVideoPresenter
             return true;
         }
 
-        // Queued after the ordering entry, so the scheduler publishes it after the foreign label.
+        // Queued after earlier publications of this queue (and any ordering entry after a foreign label),
+        // so the scheduler publishes it strictly in stream order.
         private void RecordDeferredWrite(PendingGuestPublications.Entry entry, byte[] payload)
         {
             try
             {
-                var tick = _scheduler.QueueMemoryPublication(() => PublishGuestEntry(entry, () =>
+                var dependency = _guestPublications.PredecessorTick(entry);
+                Action publication = () => PublishGuestEntry(entry, () =>
                 {
                     if (!_guestMemory.TryWrite(entry.Address, payload))
                         throw SubmissionScheduler.Fatal($"Cannot publish a held-back command write: address=0x{entry.Address:X16}.");
-                }), _guestPublications.PredecessorTick(entry));
+                });
+                ulong tick;
+                if (_signalBatch is { } open && open.Queue == entry.Queue &&
+                    _scheduler.IsLastQueuedPublication(open.Sequence, dependency, open.Tick) && open.TryAdd(publication))
+                    tick = open.Tick;
+                else
+                {
+                    var batch = new SignalBatch(entry.Queue);
+                    batch.Publications.Add(publication);
+                    tick = _scheduler.QueueMemoryPublication(batch.Publish, dependency, out batch.Sequence);
+                    batch.Tick = tick;
+                    _signalBatch = batch;
+                }
                 _guestPublications.Register(entry, tick);
                 if (tick == _scheduler.CurrentTick) EnsureBatchedGuestCommands();
                 if (_scheduler.IsTickKnownComplete(tick)) _scheduler.RunCompletedOperations();

@@ -462,4 +462,85 @@ public sealed class DeferredSignalPublicationTests
         Assert.True(foreign.Completed);
         Assert.Equal(0, (int)harness.Get("_partialLabelReadBlocked")!);
     }
+
+    private static uint[] ClockLabel(ulong address) => StreamRunner.Packet(PacketOpcode.ReleaseMemory,
+        0x528, 3u << 29, StreamRunner.Low(address), StreamRunner.High(address), 0, 0, 0);
+
+    // A GPU-clock release defers on an idle queue, and subsequent releases on the same queue queue behind it.
+    // A later WRITE_DATA on the same queue must not overtake them into guest memory; otherwise the CPU or
+    // another queue sees the later fence first and can recycle memory still targeted by the earlier release.
+    [Fact]
+    public void WriteDataAfterOwnClockEventStaysBehindEarlierDeferredRelease()
+    {
+        using var harness = new DeferredSignalHarness();
+        var graphics = harness.Runner;
+        var compute = new StreamRunner(33, graphics.Host);
+        var clock = StreamRunner.LabelAddress;
+        var earlierRelease = StreamRunner.LabelAddress + 0x80;
+        var laterFence = StreamRunner.LabelAddress + 0x100;
+        var computeReply = StreamRunner.LabelAddress + 0x180;
+
+        Assert.Equal(SubmissionProgress.Complete, graphics.Run(
+            ClockLabel(clock),
+            Label(earlierRelease, 1),
+            StreamRunner.Packet(PacketOpcode.WriteData, 0x00000500u,
+                StreamRunner.Low(laterFence), StreamRunner.High(laterFence), 9)));
+
+        // Neither the deferred release nor the later WRITE_DATA may reach guest memory before the GPU tick finishes.
+        Assert.Equal(0u, graphics.Host.ReadDword(earlierRelease));
+        Assert.Equal(0u, graphics.Host.ReadDword(laterFence));
+
+        // Another queue waiting on the held WRITE_DATA still progresses via forwarding, and holds its own write behind it.
+        Assert.Equal(SubmissionProgress.Complete, compute.Run(
+            StreamRunner.Packet(PacketOpcode.WaitRegisterMemory, 0x13,
+                StreamRunner.Low(laterFence), StreamRunner.High(laterFence), 9, uint.MaxValue, 0),
+            StreamRunner.Packet(PacketOpcode.WriteData, 0x00000500u,
+                StreamRunner.Low(computeReply), StreamRunner.High(computeReply), 7)));
+        Assert.Equal(0u, graphics.Host.ReadDword(computeReply));
+
+        PublishAll(harness);
+
+        Assert.NotEqual(0UL, graphics.Host.ReadQword(clock));
+        Assert.Equal(1u, graphics.Host.ReadDword(earlierRelease));
+        Assert.Equal(9u, graphics.Host.ReadDword(laterFence));
+        Assert.Equal(7u, graphics.Host.ReadDword(computeReply));
+        Assert.Equal(0, harness.Pending.Count);
+    }
+
+    [Fact]
+    public void ReadModifyWriteAfterOwnClockEventSuspendsUntilPendingPublicationsComplete()
+    {
+        using var harness = new DeferredSignalHarness();
+        var graphics = harness.Runner;
+        var clock = StreamRunner.LabelAddress;
+        var semaphore = StreamRunner.LabelAddress + 0x200;
+        var signal = StreamRunner.Packet(PacketOpcode.MemorySemaphore,
+            StreamRunner.Low(semaphore), StreamRunner.High(semaphore), 6u << 29);
+
+        Assert.Equal(SubmissionProgress.Blocked, graphics.Run(ClockLabel(clock), signal));
+        Assert.Equal(0ul, graphics.Host.ReadQword(semaphore));
+
+        PublishAll(harness);
+
+        Assert.Equal(SubmissionProgress.Complete, graphics.Run());
+        Assert.NotEqual(0ul, graphics.Host.ReadQword(semaphore));
+        Assert.Equal(0, harness.Pending.Count);
+    }
+
+    [Fact]
+    public void KernelWriteStreamRefusesWhileQueueHasPendingPublications()
+    {
+        using var harness = new DeferredSignalHarness();
+        var graphics = harness.Runner;
+        var stream = (SharpEmu.Libs.VideoOut.IKernelWriteStream)harness.Presenter;
+
+        Assert.False(stream.InCrossQueueOrderWindow);
+        Assert.Equal(SubmissionProgress.Complete, graphics.Run(ClockLabel(StreamRunner.LabelAddress)));
+        Assert.True(stream.InCrossQueueOrderWindow);
+
+        PublishAll(harness);
+
+        Assert.False(stream.InCrossQueueOrderWindow);
+        Assert.Equal(0, harness.Pending.Count);
+    }
 }

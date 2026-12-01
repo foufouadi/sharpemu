@@ -802,10 +802,13 @@ internal static unsafe partial class VulkanVideoPresenter
             _relay.RunPendingCommands();
         }
 
+        private int _commandThreadQueueId = -1;
+
         public void BeginSubmission(int queueId, ulong submissionId, object? geometrySnapshots)
         {
             if (OnCommandThread)
             {
+                _commandThreadQueueId = queueId;
                 // The translation state belongs to this thread; the queue context to the render thread.
                 _translation.BeginSubmission(queueId, submissionId, geometrySnapshots, _commandStream.GetInterpreter(queueId));
                 // Workers use queue-independent recording buffers. The join binds their

@@ -47,7 +47,8 @@ internal static unsafe partial class VulkanVideoPresenter
         {
             if (!ResourceMaterializer.RecordMipStatistics)
             {
-                if (!OnCommandThread)
+                if (!OnCommandThread ||
+                    (_commandThreadQueueId >= 0 ? HasPendingOrderDependency(_commandThreadQueueId) : _guestPublications.Count != 0))
                 {
                     return false;
                 }
