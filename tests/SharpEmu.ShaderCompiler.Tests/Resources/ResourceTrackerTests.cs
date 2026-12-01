@@ -1182,20 +1182,28 @@ public sealed class ResourceTrackerTests
         var snapshot = new ResourceSnapshot();
         var specialization = new ResourceSpecialization();
         Assert.True(ResourceMaterializer.Materialize(plan, Inputs(userData), ref snapshot, ref specialization));
-        // A buffer only read by untyped formatted loads takes its format and select from shader data: another select
-        // (or format) is the same specialization, and the layout carries the V# word 3 of each buffer.
-        var applied = ResourceMaterializer.ApplyTo(plan, specialization);
+        // The first format/select stays statically specialized for single-format compute shaders.
+        Assert.Equal(Format32x2Float, specialization.Buffers[0].DescriptorFormat);
+        Assert.Equal(swizzle, specialization.Buffers[0].DescriptorSwizzle);
+
+        // Once a second distinct select or format is seen, the buffer promotes to RuntimeBufferFormat and all later
+        // formats/selects share one specialization with V# word 3 carried in shader data.
+        userData[3] ^= 1u << 9;
+        var promotedSnapshot = new ResourceSnapshot();
+        var promotedSpecialization = new ResourceSpecialization();
+        Assert.True(ResourceMaterializer.Materialize(plan, Inputs(userData), ref promotedSnapshot, ref promotedSpecialization));
+        var applied = ResourceMaterializer.ApplyTo(plan, promotedSpecialization);
         Assert.Equal(DescriptorConstants.RuntimeBufferFormat, applied.Info.Buffers[0].DescriptorFormat);
-        Assert.Equal(DescriptorConstants.RuntimeBufferFormat, specialization.Buffers[0].DescriptorFormat);
+        Assert.Equal(DescriptorConstants.RuntimeBufferFormat, promotedSpecialization.Buffers[0].DescriptorFormat);
         var layout = BindingLayout.Allocate(applied.Info, [], false, false, false, 0);
         Assert.Equal(1u, layout.BufferFormatCount);
         Assert.Equal(layout.BufferFormatsDword + 1, layout.ShaderDataDwordCount);
 
-        userData[3] ^= 1u << 9;
+        userData[3] ^= 1u << 6;
         var changedSnapshot = new ResourceSnapshot();
         var changedSpecialization = new ResourceSpecialization();
         Assert.True(ResourceMaterializer.Materialize(plan, Inputs(userData), ref changedSnapshot, ref changedSpecialization));
-        Assert.Equal(specialization, changedSpecialization);
+        Assert.Equal(promotedSpecialization, changedSpecialization);
     }
 
     [Fact]

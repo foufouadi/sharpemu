@@ -173,6 +173,14 @@ public sealed class Gen5TypedBufferLoadSpirvTests
         uint[] userData = [0, 0, 0, 0, 0, 0, 0, 0, 0x2000, 0, 64, 77u << 12];
         var snapshot = new ResourceSnapshot();
         var specialization = new ResourceSpecialization();
+        if (!typed)
+        {
+            // Seed a distinct first format so the second format triggers adaptive RuntimeBufferFormat promotion.
+            uint[] firstData = [0, 0, 0, 0, 0, 0, 0, 0, 0x2000, 0, 64, 20u << 12];
+            Assert.True(ResourceMaterializer.Materialize(plan, ResourceTestProgram.Inputs(firstData),
+                ref snapshot, ref specialization, out var seedFailure), seedFailure.ToString());
+            Assert.Equal(20u, Assert.Single(specialization.Buffers).DescriptorFormat);
+        }
         Assert.True(ResourceMaterializer.Materialize(plan, ResourceTestProgram.Inputs(userData),
             ref snapshot, ref specialization, out var failure), failure.ToString());
         var resources = ResourceMaterializer.ApplyTo(plan, specialization);

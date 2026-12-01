@@ -9,6 +9,7 @@ public static partial class ResourceMaterializer
     internal sealed class SpecializationGuard
     {
         internal bool StableImageBindings;
+        internal long SeenFormatsEpoch;
         internal uint[] Buffers = [];
         internal uint[][] Images = [];
         internal uint[][] Samplers = [];
@@ -37,6 +38,7 @@ public static partial class ResourceMaterializer
         return new SpecializationGuard
         {
             StableImageBindings = plan.StableImageBindings,
+            SeenFormatsEpoch = Volatile.Read(ref plan.SeenFormatsEpoch),
             Buffers = snapshot.Buffers.Select((words, index) => BufferGuardKey(plan, index, words)).ToArray(),
             Images = snapshot.Images.Select(words => words.ToArray()).ToArray(),
             Samplers = snapshot.Samplers.Select(words => words.ToArray()).ToArray(),
@@ -47,6 +49,7 @@ public static partial class ResourceMaterializer
         bool checkSamplers = true)
     {
         if (plan.StableImageBindings != guard.StableImageBindings ||
+            Volatile.Read(ref plan.SeenFormatsEpoch) != guard.SeenFormatsEpoch ||
             snapshot.Buffers.Length != guard.Buffers.Length || snapshot.Images.Length != guard.Images.Length ||
             snapshot.IndirectImages.Count != 0 || snapshot.BufferCandidateTables.Count != 0) return false;
         for (var index = 0; index < guard.Buffers.Length; index++)

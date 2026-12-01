@@ -30,7 +30,7 @@ public sealed class NullBufferFormatPredictionTests
     public void ANullWrittenBufferTakesTheFormatOfItsSiblings(uint components, bool enabled, bool predicted)
     {
         var specialization = WithPrediction(enabled, () => Materialize(Plan(components, written: true), [0, 0, 0, 0]));
-        Assert.Equal(RunTime, specialization.Buffers[0]);
+        Assert.Equal(Sibling, specialization.Buffers[0]);
         Assert.Equal(predicted ? Sibling : Unformatted, specialization.Buffers[1]);
     }
 
@@ -44,20 +44,23 @@ public sealed class NullBufferFormatPredictionTests
         Assert.Equal(Unformatted, boundBuffer.Buffers[1]);
     }
 
-    // A load-only buffer reads its V# word 3 from shader data; a null V# (format 0) decodes there as the format-0
-    // specialization would, so a pass that leaves the slot null, binds it without a format or binds it with one builds
-    // the same module.
+    // A load-only buffer keeps its exact specialization while monomorphic and promotes to RuntimeBufferFormat once
+    // both null/unformatted and formatted descriptors (or multiple distinct formats) are bound, sharing one module.
     [Theory]
     [InlineData(true)]
     [InlineData(false)]
-    public void ALoadOnlyBufferHasOneSpecializationNullOrBound(bool prediction)
+    public void ALoadOnlyBufferPromotesToOneRuntimeSpecializationAcrossNullAndBoundFormats(bool prediction)
     {
         var plan = Plan(4, written: false);
-        var (nullBuffer, unformatted, formatted) = WithPrediction(prediction, () =>
-            (Materialize(plan, [0, 0, 0, 0]), Materialize(plan, [0x2000, 0, 64, 0]), Materialize(plan, [0x2000, 0, 64, (13u << 12) | 0xFAC])));
-        Assert.Equal(RunTime, nullBuffer.Buffers[1]);
+        var (nullBuffer, unformatted, formatted, anotherFormatted) = WithPrediction(prediction, () =>
+            (Materialize(plan, [0, 0, 0, 0]),
+             Materialize(plan, [0x2000, 0, 64, 0]),
+             Materialize(plan, [0x2000, 0, 64, (13u << 12) | 0xFAC]),
+             Materialize(plan, [0x2000, 0, 64, (22u << 12) | 0xFAC])));
+        Assert.Equal(Unformatted, nullBuffer.Buffers[1]);
         Assert.Equal(nullBuffer, unformatted);
-        Assert.Equal(nullBuffer, formatted);
+        Assert.Equal(RunTime, formatted.Buffers[1]);
+        Assert.Equal(formatted, anotherFormatted);
     }
 
     private static ShaderResourcePlan Plan(uint components, bool written)

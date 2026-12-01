@@ -2015,14 +2015,13 @@ public static partial class ResourceMaterializer
             PredictNullFormattedBuffers(info, snapshot.Buffers, buffers);
         }
 
-        // A buffer only read by untyped formatted loads converts with the format and select the draw binds, which shader
-        // data carries (BindingLayout.BufferFormatsDword): one specialization serves every format. A null V# is one of them:
-        // its word 3 has format 0, which the run-time decode reads as the format-0 specialization does (no component, so
-        // zero, or one for W and a select of 1), so a slot that a pass leaves null compiles no second module.
+        // A compute load-only formatted buffer keeps its exact static format while only one format is ever bound
+        // (preserving native GPU speed for single-format full-screen passes), and promotes to RuntimeBufferFormat
+        // once a second distinct format or select is observed so polymorphic dispatches share one module.
         var runtimeFormat = RuntimeFormatted(plan);
         for (var index = 0; index < runtimeFormat.Length; index++)
         {
-            if (runtimeFormat[index])
+            if (runtimeFormat[index] && IsPolymorphicBufferFormat(plan, index, buffers[index]))
             {
                 buffers[index] = new BufferSpecialization(DescriptorConstants.RuntimeBufferFormat, DescriptorConstants.IdentityDestinationSelect);
             }
@@ -2394,7 +2393,8 @@ public static partial class ResourceMaterializer
         for (var index = 0; index < count; index++)
         {
             var buffer = specialization.Buffers[index];
-            if (!runtimeFormat[index] || buffer.DescriptorFormat == DescriptorConstants.RuntimeBufferFormat)
+            if (!runtimeFormat[index] || buffer.DescriptorFormat == DescriptorConstants.RuntimeBufferFormat ||
+                !IsPolymorphicBufferFormat(plan, index, buffer))
             {
                 continue;
             }
@@ -2404,6 +2404,44 @@ public static partial class ResourceMaterializer
         }
 
         return canonical ?? specialization;
+    }
+
+    private static bool IsPolymorphicBufferFormat(ShaderResourcePlan plan, int index, BufferSpecialization current)
+    {
+        if (current.DescriptorFormat == DescriptorConstants.RuntimeBufferFormat)
+        {
+            return true;
+        }
+
+        var seen = Volatile.Read(ref plan.SeenBufferFormats);
+        if (seen is null)
+        {
+            var created = new long[plan.Info.Buffers.Count];
+            seen = Interlocked.CompareExchange(ref plan.SeenBufferFormats, created, null) ?? created;
+        }
+
+        var packed = (1L << 32) | ((long)(current.DescriptorFormat & 0x7Fu) << 12) | (current.DescriptorSwizzle & 0xFFFu);
+        var existing = Volatile.Read(ref seen[index]);
+        if (existing == packed)
+        {
+            return false;
+        }
+
+        if (existing == 0)
+        {
+            existing = Interlocked.CompareExchange(ref seen[index], packed, 0);
+            if (existing == 0 || existing == packed)
+            {
+                return false;
+            }
+        }
+
+        if (existing != -1L && Interlocked.Exchange(ref seen[index], -1L) != -1L)
+        {
+            Interlocked.Increment(ref plan.SeenFormatsEpoch);
+        }
+
+        return true;
     }
 
     // The buffers whose formatted accesses are untyped loads only (BUFFER_LOAD_FORMAT_*), in compute programs: their

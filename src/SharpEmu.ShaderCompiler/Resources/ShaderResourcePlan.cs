@@ -40,6 +40,10 @@ public sealed partial class ShaderResourcePlan
     internal int SharedImageCandidates;
     internal int SharedImageKeys;
     internal bool[]? RuntimeFormattedBuffers;
+    // Per-buffer adaptive format tracker for compute load-only formatted buffers:
+    // 0 = unseen, packed (1L<<32 | format<<12 | select) = single seen format, -1 = polymorphic (use RuntimeBufferFormat).
+    internal long[]? SeenBufferFormats;
+    internal long SeenFormatsEpoch;
     public uint UserDataBase => Graph.UserDataBase;
     public uint UserDataCount => Graph.UserDataCount;
     public MemoryAccessTable Memory => Graph.Memory;

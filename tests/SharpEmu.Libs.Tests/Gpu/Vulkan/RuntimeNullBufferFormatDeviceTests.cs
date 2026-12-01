@@ -34,6 +34,11 @@ public sealed class RuntimeNullBufferFormatDeviceTests(HeadlessVulkanFixture fix
         var plan = ShaderResourcePlan.Extract(program, ShaderStage.Compute, Hash, 0, 64, scalarDataOnDevice: false);
         var snapshot = new ResourceSnapshot();
         var specialization = new ResourceSpecialization();
+        // A prior concrete format promotes the buffer to RuntimeBufferFormat when a null (format-0) slot is later bound.
+        var boundRegisters = (uint[])registers.Clone();
+        boundRegisters[11] = (20u << 12) | select;
+        Assert.True(ResourceMaterializer.Materialize(plan, Inputs(boundRegisters), ref snapshot, ref specialization));
+        Assert.Equal(20u, specialization.Buffers[0].DescriptorFormat);
         Assert.True(ResourceMaterializer.Materialize(plan, Inputs(registers), ref snapshot, ref specialization));
         Assert.Equal(DescriptorConstants.RuntimeBufferFormat, specialization.Buffers[0].DescriptorFormat);
         var formatZero = specialization.Clone();
