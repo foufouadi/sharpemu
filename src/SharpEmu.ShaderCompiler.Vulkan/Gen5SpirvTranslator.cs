@@ -4442,8 +4442,10 @@ public static partial class Gen5SpirvTranslator
             {
                 var (_, loadedNumberFormat) = DecodeGfx10BufferFormat(
                     BitwiseAnd(ShiftRightLogical(descriptorWord3, UInt(12)), UInt(0x7F)));
-                StoreBufferD16Components(control.VectorData,
-                    BufferFormatLoadValues(bindingIndex, byteAddress, descriptorWord3, loadedHalves), loadedNumberFormat,
+                var values = descriptorFormat == DescriptorConstants.RuntimeBufferFormat
+                    ? RuntimeFormatBufferLoadValues(bindingIndex, byteAddress, descriptorWord3, loadedHalves)
+                    : BufferFormatLoadValues(bindingIndex, byteAddress, descriptorWord3, loadedHalves);
+                StoreBufferD16Components(control.VectorData, values, loadedNumberFormat,
                     IsFormatD16High(instruction.Opcode));
                 return true;
             }
@@ -5093,7 +5095,7 @@ public static partial class Gen5SpirvTranslator
 
             var words = LoadDeviceBufferWords(baseAddress, size, byteAddress, needed.Length, needed);
             uint[] values;
-            if (_module.TryGetConstantValue(descriptorWord3, out _))
+            if (_module.TryGetConstantValue(descriptorWord3, out _) || !AllowsDontInlineHelpers)
             {
                 values = DecodeTypedElement(words, byteAddress, size, descriptorWord3, UInt(componentCount), (int)componentCount);
             }
@@ -5325,9 +5327,19 @@ public static partial class Gen5SpirvTranslator
 
         // A formatted untyped load of a buffer whose format is shader data (RuntimeBufferFormat): the element's first five
         // dwords go to the shared decoder (EmitTypedElementDecoder), which the driver compiles once for the module, instead
-        // of a decode for every format inline at each load. A word past the binding reads zero, and the element is bounded
-        // by the binding's size.
+        // of a decode for every format inline at each load. Half-wave modules decode inline with the same compact layout
+        // table (DecodeTypedElement) to avoid a DontInline call. A word past the binding reads zero, and the element is
+        // bounded by the binding's size.
         private void EmitRuntimeFormatBufferLoad(int bindingIndex, uint byteAddress, uint descriptorWord3, uint vectorData, uint componentCount)
+        {
+            var values = RuntimeFormatBufferLoadValues(bindingIndex, byteAddress, descriptorWord3, componentCount);
+            for (uint destination = 0; destination < componentCount; destination++)
+            {
+                StoreV(vectorData + destination, values[destination]);
+            }
+        }
+
+        private uint[] RuntimeFormatBufferLoadValues(int bindingIndex, uint byteAddress, uint descriptorWord3, uint componentCount)
         {
             var dwordAddress = ShiftRightLogical(byteAddress, UInt(2));
             var words = new uint[5];
@@ -5336,18 +5348,27 @@ public static partial class Gen5SpirvTranslator
                 words[index] = LoadBufferWord(bindingIndex, index == 0 ? dwordAddress : IAdd(dwordAddress, UInt((uint)index)));
             }
 
+            var byteSize = BufferByteSize(bindingIndex);
+            if (!AllowsDontInlineHelpers)
+            {
+                return DecodeTypedElement(words, byteAddress, byteSize, descriptorWord3, UInt(componentCount), (int)componentCount);
+            }
+
             if (_typedElementDecoder == 0)
             {
                 _typedElementDecoder = _module.AllocateId();
             }
 
             var decoded = _module.AddInstruction(SpirvOp.FunctionCall, _uvec4Type, _typedElementDecoder,
-                words[0], words[1], words[2], words[3], words[4], byteAddress, BufferByteSize(bindingIndex), descriptorWord3,
+                words[0], words[1], words[2], words[3], words[4], byteAddress, byteSize, descriptorWord3,
                 UInt(componentCount));
+            var values = new uint[componentCount];
             for (uint destination = 0; destination < componentCount; destination++)
             {
-                StoreV(vectorData + destination, _module.AddInstruction(SpirvOp.CompositeExtract, _uintType, decoded, destination));
+                values[destination] = _module.AddInstruction(SpirvOp.CompositeExtract, _uintType, decoded, destination);
             }
+
+            return values;
         }
 
         // A binding's size in bytes as IsBufferWordInRange bounds it; an unknown length (zero from OpArrayLength) is unbounded.

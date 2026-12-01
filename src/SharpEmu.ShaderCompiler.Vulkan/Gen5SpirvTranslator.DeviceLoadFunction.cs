@@ -26,7 +26,7 @@ public static partial class Gen5SpirvTranslator
 
         // Whether this program's compact device dword loads go through the shared function.
         private bool UsesSharedDeviceLoads =>
-            SharedDeviceLoads && _compactMemoryAccess && _pageTable != 0 && _deviceAddressFaultPage != 0 &&
+            AllowsDontInlineHelpers && SharedDeviceLoads && _compactMemoryAccess && _pageTable != 0 && _deviceAddressFaultPage != 0 &&
             !_request.TraceDeviceAddressFaults;
 
         // One dword through the page table, in the shared function: allowed gates the load (a refused dword reads zero),

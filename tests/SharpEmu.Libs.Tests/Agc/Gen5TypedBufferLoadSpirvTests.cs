@@ -72,6 +72,35 @@ public sealed class Gen5TypedBufferLoadSpirvTests
         Assert.DoesNotContain(OpAtomicCompareExchange, ModuleOpcodes(shader.Spirv));
     }
 
+    [Theory]
+    [InlineData("BufferLoadFormatXyzw", 4u)]
+    [InlineData("BufferLoadFormatD16Xy", 1u)]
+    public void HalfWaveRuntimeFormatLoad_DecodesInlineWithoutFunctionCall(string opcode, uint dwordCount)
+    {
+        var request = CreateCompileRequest(opcode, typed: false, typedFormat: 0, dwordCount: dwordCount,
+            waveSize: 64, localSizeX: 64, hostWave64Supported: false, hostComputeSubgroup32: true);
+        Assert.Equal(DescriptorConstants.RuntimeBufferFormat, Assert.Single(request.Resources.Info.Buffers).DescriptorFormat);
+        Assert.True(Gen5SpirvTranslator.TryCompileProgram(request, out var shader, out var error), error);
+
+        var names = ModuleNames(shader.Spirv);
+        Assert.Contains(DescriptorFormatTableName, names);
+        Assert.Contains("gfx10ComponentLayouts", names);
+        Assert.DoesNotContain("decodeTypedElement", names);
+        Assert.DoesNotContain(OpFunctionCall, ModuleOpcodes(shader.Spirv));
+    }
+
+    [Fact]
+    public void NonHalfWaveRuntimeFormatLoad_UsesSharedDecoderFunction()
+    {
+        var request = CreateCompileRequest("BufferLoadFormatXyzw", typed: false, typedFormat: 0, dwordCount: 4,
+            waveSize: 32, localSizeX: 64);
+        Assert.True(Gen5SpirvTranslator.TryCompileProgram(request, out var shader, out var error), error);
+
+        Assert.Contains("decodeTypedElement", ModuleNames(shader.Spirv));
+        Assert.Contains(OpFunctionCall, ModuleOpcodes(shader.Spirv));
+    }
+
+    private const uint OpFunctionCall = 57;
     private const uint OpAtomicCompareExchange = 230;
 
     private static Gen5SpirvShader CompileBufferProgram(string opcode, bool typed, uint typedFormat, uint dwordCount)
@@ -113,7 +142,11 @@ public sealed class Gen5TypedBufferLoadSpirvTests
         string opcode,
         bool typed,
         uint typedFormat,
-        uint dwordCount)
+        uint dwordCount,
+        uint waveSize = 32,
+        uint localSizeX = 1,
+        bool hostWave64Supported = false,
+        bool hostComputeSubgroup32 = false)
     {
         var load = new Gen5ShaderInstruction(
             0,
@@ -145,7 +178,13 @@ public sealed class Gen5TypedBufferLoadSpirvTests
         var resources = ResourceMaterializer.ApplyTo(plan, specialization);
         var layout = BindingLayout.Allocate(resources.Info,
             BindingLayout.CollectUserDataRegisters(program, 0, 12), false, false, false);
-        return new ShaderCompileRequest(plan, resources, layout);
+        return new ShaderCompileRequest(plan, resources, layout)
+        {
+            WaveSize = waveSize,
+            LocalSizeX = localSizeX,
+            HostWave64Supported = hostWave64Supported,
+            HostComputeSubgroup32 = hostComputeSubgroup32,
+        };
     }
 
     private static IReadOnlyList<string> ModuleNames(byte[] spirv)

@@ -33,6 +33,11 @@ public static partial class Gen5SpirvTranslator
 
         private bool UsesHalfWaveSubgroups => _waveLowering is HalfWave64Lowering && UsesSubgroupOperations();
 
+        // NVIDIA miscompiles half-wave (lane-local wave64) compute modules that contain a real DontInline
+        // function call (see #1174, Demon's Souls culling compute 9ED1CCCAF309EC89). Keep helper sequences
+        // inline in half-wave modules instead of emitting DontInline FunctionCalls.
+        private bool AllowsDontInlineHelpers => _waveLowering is not HalfWave64Lowering;
+
         private uint HalfWaveThreadCount => checked(_localSizeX * _localSizeY * _localSizeZ);
 
         private uint HalfWaveLocalIndex() =>
