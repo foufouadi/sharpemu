@@ -2406,9 +2406,12 @@ public static partial class ResourceMaterializer
         return canonical ?? specialization;
     }
 
-    // The buffers whose formatted accesses are untyped loads only (BUFFER_LOAD_FORMAT_*), outside mesh programs: their
+    // The buffers whose formatted accesses are untyped loads only (BUFFER_LOAD_FORMAT_*), in compute programs: their
     // conversion reads the format and select from shader data at run time, so the bound format does not shape the module.
     // A formatted store (it drops on format 0 and packs per format) or a typed access keeps the exact specialization.
+    // Graphics programs keep the exact format: their vertex fetches and material loads run per vertex or pixel, where the
+    // run-time decode costs GPU time every frame, and it made Ghost of Yōtei's large pixel and vertex libraries compile
+    // in 35-75 s instead of 1-15 s. The variants that a run-time format collapses are compute dispatches.
     private static bool[] RuntimeFormatted(ShaderResourcePlan plan)
     {
         var cached = Volatile.Read(ref plan.RuntimeFormattedBuffers);
@@ -2419,7 +2422,7 @@ public static partial class ResourceMaterializer
 
         var loads = new bool[plan.Info.Buffers.Count];
         var other = new bool[loads.Length];
-        if (plan.Stage != ShaderStage.Mesh)
+        if (plan.Stage == ShaderStage.Compute)
         {
             foreach (var memory in plan.Memory.Entries)
             {
