@@ -172,7 +172,8 @@ public sealed class GcnComputeDeviceTests(HeadlessVulkanFixture fixture) : IClas
             runner.Dispatch(userData, new Dictionary<DescriptorBindingKind, GpuBuffer[]>
                 { [DescriptorBindingKind.Buffers] = [command, data, output] }, 1,
                 bufferRanges: [12, 256, (destinationWord + (ulong)boundWords) * 4],
-                bufferStrides: [.. snapshot.Buffers.Select(static words => (words[1] >> 16) & 0x3FFF)]);
+                bufferStrides: [.. snapshot.Buffers.Select(static words => (words[1] >> 16) & 0x3FFF)],
+                bufferWord3s: layout.BufferFormatCount != 0 ? [.. snapshot.Buffers.Take((int)layout.BufferFormatCount).Select(words => words[3])] : null);
         });
         var actual = runner.ReadBack(output, destinationWord * 4UL, 256);
         for (var index = (int)boundWords; index < values.Length; index++) values[index] = 0xCDCDCDCD;
@@ -267,7 +268,8 @@ public sealed class GcnComputeDeviceTests(HeadlessVulkanFixture fixture) : IClas
             BinaryPrimitives.WriteSingleLittleEndian(sourceBytes.AsSpan(index * 4), values[index]);
         source.Write(0, sourceBytes);
         harness.Run(() => runner.Dispatch(userData,
-            new Dictionary<DescriptorBindingKind, GpuBuffer[]> { [DescriptorBindingKind.Buffers] = [source, output] }, 1));
+            new Dictionary<DescriptorBindingKind, GpuBuffer[]> { [DescriptorBindingKind.Buffers] = [source, output] }, 1,
+            bufferWord3s: layout.BufferFormatCount != 0 ? [.. snapshot.Buffers.Take((int)layout.BufferFormatCount).Select(words => words[3])] : null));
         var actual = runner.ReadBack(output, 0, 1024);
         for (var lane = 0; lane < 64; lane++)
             Assert.Equal(sourceBytes, actual.AsSpan(lane * 16, 16).ToArray());
