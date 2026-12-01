@@ -64,6 +64,7 @@ internal static partial class VulkanVideoPresenter
             // The store's length; a pooled Data can be longer.
             public int Length;
             public bool Kernel;
+            public int QueueId = -1;
             // A store over more than PendingStorePages.LargePages pages, kept as one range in the page index.
             public bool Large;
             // Data came from StoreBufferPool.Shared and returns there once the store lands.
@@ -327,18 +328,32 @@ internal static partial class VulkanVideoPresenter
         internal const int ProducerRunWait = 4;
         private volatile int _producerState;
 
-        public void PostWrite(ulong address, ReadOnlySpan<byte> data, bool kernel = false) => PostOwnedWrite(address, data.ToArray(), kernel);
+        public long CurrentSequence => Volatile.Read(ref _enqueued);
 
-        public void PostOwnedWrite(ulong address, byte[] data, bool kernel) => PostStore(address, data, data.Length, kernel, pooled: false);
+        public void PostWrite(ulong address, ReadOnlySpan<byte> data, bool kernel = false) =>
+            PostStore(address, data.ToArray(), data.Length, kernel, pooled: false, queueId: -1);
+
+        public void PostOwnedWrite(ulong address, byte[] data, bool kernel) =>
+            PostStore(address, data, data.Length, kernel, pooled: false, queueId: -1);
 
         // The first length bytes of a buffer rented from StoreBufferPool.Shared, which takes it back once the store lands.
-        public void PostPooledWrite(ulong address, byte[] data, int length, bool kernel) => PostStore(address, data, length, kernel, pooled: true);
+        public void PostPooledWrite(ulong address, byte[] data, int length, bool kernel) =>
+            PostStore(address, data, length, kernel, pooled: true, queueId: -1);
 
-        private void PostStore(ulong address, byte[] data, int length, bool kernel, bool pooled)
+        public void PostKernelWrite(ulong address, ReadOnlySpan<byte> data, int queueId) =>
+            PostStore(address, data.ToArray(), data.Length, kernel: true, pooled: false, queueId);
+
+        public void PostKernelOwnedWrite(ulong address, byte[] data, int queueId) =>
+            PostStore(address, data, data.Length, kernel: true, pooled: false, queueId);
+
+        public void PostKernelPooledWrite(ulong address, byte[] data, int length, int queueId) =>
+            PostStore(address, data, length, kernel: true, pooled: true, queueId);
+
+        private void PostStore(ulong address, byte[] data, int length, bool kernel, bool pooled, int queueId)
         {
             var item = new Item
             {
-                Kind = Kind.Write, Address = address, Data = data, Length = length, Kernel = kernel, Pooled = pooled,
+                Kind = Kind.Write, Address = address, Data = data, Length = length, Kernel = kernel, QueueId = queueId, Pooled = pooled,
                 Large = PendingStorePages.IsLarge(address, (ulong)length),
             };
             lock (_writeLock)
@@ -540,18 +555,22 @@ internal static partial class VulkanVideoPresenter
         }
 
         // Guest memory as the stream sees it: with its own stores applied, queued or not.
-        public bool ReadOverlay(ulong address, Span<byte> destination)
+        public bool ReadOverlay(ulong address, Span<byte> destination) => ReadOverlay(address, destination, out _, out _);
+
+        public bool ReadOverlay(ulong address, Span<byte> destination, out bool heldOverlaid, out bool nonHeldOverlap)
         {
             WaitForPendingRange(address, (ulong)destination.Length);
             if (!HasPendingStores(address, (ulong)destination.Length))
             {
-                return _memory.TryRead(address, destination);
+                return _presenter.ReadMemoryWithHeldWrites(address, destination, long.MaxValue,
+                    PendingGuestPublications.UnregisteredHeldWritePolicy.Include, out heldOverlaid, out nonHeldOverlap);
             }
 
             lock (_writeLock)
             {
                 AwaitLanding(address, destination.Length);
-                if (!_memory.TryRead(address, destination))
+                if (!_presenter.ReadMemoryWithHeldWrites(address, destination, long.MaxValue,
+                    PendingGuestPublications.UnregisteredHeldWritePolicy.Reject, out heldOverlaid, out nonHeldOverlap))
                 {
                     return false;
                 }
@@ -570,7 +589,11 @@ internal static partial class VulkanVideoPresenter
 
         // Guest memory as a draw at this stream position sees it: the queued stores before it applied,
         // none of the later ones. A queued fill or copy before it into the range cannot be read ahead.
-        public bool ReadOverlayBefore(ulong address, Span<byte> destination, long sequence)
+        public bool ReadOverlayBefore(ulong address, Span<byte> destination, long sequence) =>
+            ReadOverlayBefore(address, destination, sequence, out _, out _);
+
+        public bool ReadOverlayBefore(ulong address, Span<byte> destination, long sequence, out bool heldOverlaid, out bool nonHeldOverlap,
+            bool throwOnPendingRange = true)
         {
             var size = (ulong)destination.Length;
             if (!HasPendingStores(address, size))
@@ -581,12 +604,16 @@ internal static partial class VulkanVideoPresenter
                     {
                         if (pending.Sequence != 0 && pending.Sequence < sequence && address < pending.Address + pending.RangeSize && pending.Address < address + size)
                         {
-                            throw new SerialResolveRequiredException("pending range read");
+                            if (throwOnPendingRange) throw new SerialResolveRequiredException("pending range read");
+                            heldOverlaid = false;
+                            nonHeldOverlap = false;
+                            return false;
                         }
                     }
                 }
 
-                return _memory.TryRead(address, destination);
+                return _presenter.ReadMemoryWithHeldWrites(address, destination, sequence,
+                    PendingGuestPublications.UnregisteredHeldWritePolicy.Include, out heldOverlaid, out nonHeldOverlap);
             }
             lock (_writeLock)
             {
@@ -595,11 +622,15 @@ internal static partial class VulkanVideoPresenter
                 {
                     if (pending.Sequence != 0 && pending.Sequence < sequence && address < pending.Address + pending.RangeSize && pending.Address < address + size)
                     {
-                        throw new SerialResolveRequiredException("pending range read");
+                        if (throwOnPendingRange) throw new SerialResolveRequiredException("pending range read");
+                        heldOverlaid = false;
+                        nonHeldOverlap = false;
+                        return false;
                     }
                 }
 
-                if (!_memory.TryRead(address, destination))
+                if (!_presenter.ReadMemoryWithHeldWrites(address, destination, sequence,
+                    PendingGuestPublications.UnregisteredHeldWritePolicy.Reject, out heldOverlaid, out nonHeldOverlap))
                 {
                     return false;
                 }
@@ -1301,6 +1332,11 @@ internal static partial class VulkanVideoPresenter
             lock (_writeLock)
             {
                 var data = item.Data.AsSpan(0, item.Length);
+                if (item.Kernel && _presenter.TryDeferKernelWriteOnRenderThread(item.QueueId, item.Address, item.Data!, item.Length, item.Pooled, item.Sequence))
+                {
+                    RetireStoreLocked(item, written: true, returnPooled: false);
+                    return;
+                }
                 if (item.Kernel && _presenter.TryApplyKernelWriteOverGpuBytes(item.Address, data))
                 {
                     RetireStoreLocked(item, true);
@@ -1345,7 +1381,7 @@ internal static partial class VulkanVideoPresenter
             }
         }
 
-        private void RetireStoreLocked(Item item, bool written)
+        private void RetireStoreLocked(Item item, bool written, bool returnPooled = true)
         {
             if (!ReferenceEquals(_pendingWrites.Peek(), item))
             {
@@ -1364,7 +1400,10 @@ internal static partial class VulkanVideoPresenter
             // No reader reaches the store once it left the queue and the index under this lock.
             if (item.Pooled)
             {
-                StoreBufferPool.Shared.Return(item.Data!);
+                if (returnPooled)
+                {
+                    StoreBufferPool.Shared.Return(item.Data!);
+                }
                 item.Data = null;
             }
         }

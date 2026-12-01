@@ -514,6 +514,7 @@ public static partial class AgcExports
                 var host = _owner._host;
                 var started = Stopwatch.GetTimestamp();
                 work.Reads.CopyFrom(worker.TemplateReads);
+                work.Reads.Sequence = work.Sequence;
                 host.BeginWorkerResolve(work.Sequence, work.Reads);
                 work.Reads.Version = worker.TemplateReads.Version;
                 work.Reads.Publications = worker.TemplateReads.Publications;

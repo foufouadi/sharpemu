@@ -49,9 +49,10 @@ internal sealed unsafe class VirtualGpuClock : IDisposable
     private ulong _reportBusy;
     private long _reportStart = Stopwatch.GetTimestamp();
 
-    private sealed class BufferQueries(QueryPool pool)
+    private sealed class BufferQueries(QueryPool pool, uint capacity)
     {
         public readonly QueryPool Pool = pool;
+        public readonly uint Capacity = capacity;
         public bool Unprocessed;
         public readonly List<ulong> StampIds = new();
     }
@@ -97,24 +98,25 @@ internal sealed unsafe class VirtualGpuClock : IDisposable
         return clock;
     }
 
-    public void BeginBuffer(CommandBuffer command)
+    public void BeginBuffer(CommandBuffer command, bool supportsStamps = true)
     {
         lock (_gate)
         {
             if (!_buffers.TryGetValue(command.Handle, out var queries))
             {
+                var capacity = supportsStamps ? QueriesPerBuffer : (uint)FixedSlots;
                 var createInfo = new QueryPoolCreateInfo
                 {
                     SType = StructureType.QueryPoolCreateInfo,
                     QueryType = QueryType.Timestamp,
-                    QueryCount = QueriesPerBuffer,
+                    QueryCount = capacity,
                 };
                 if (_vk.CreateQueryPool(_device, &createInfo, null, out var pool) != Result.Success)
                 {
                     return;
                 }
 
-                queries = new BufferQueries(pool);
+                queries = new BufferQueries(pool, capacity);
                 _buffers.Add(command.Handle, queries);
             }
             else if (queries.Unprocessed)
@@ -126,7 +128,7 @@ internal sealed unsafe class VirtualGpuClock : IDisposable
 
             queries.Unprocessed = false;
             queries.StampIds.Clear();
-            _vk.CmdResetQueryPool(command, queries.Pool, 0, QueriesPerBuffer);
+            _vk.CmdResetQueryPool(command, queries.Pool, 0, queries.Capacity);
             _vk.CmdWriteTimestamp2(command, PipelineStageFlags2.TopOfPipeBit, queries.Pool, 0);
         }
     }
@@ -178,7 +180,7 @@ internal sealed unsafe class VirtualGpuClock : IDisposable
         lock (_gate)
         {
             if (!_buffers.TryGetValue(command.Handle, out var queries) ||
-                FixedSlots + queries.StampIds.Count >= QueriesPerBuffer)
+                FixedSlots + queries.StampIds.Count >= queries.Capacity)
             {
                 _overflow++;
                 return null;
@@ -272,10 +274,18 @@ internal sealed unsafe class VirtualGpuClock : IDisposable
                     continue;
                 }
 
-                var stamps = new (ulong Id, ulong Timestamp)[queries.StampIds.Count];
-                for (var index = 0; index < stamps.Length; index++)
+                (ulong Id, ulong Timestamp)[] stamps;
+                if (queries.StampIds.Count == 0)
                 {
-                    stamps[index] = (queries.StampIds[index], values[FixedSlots + index] & _timestampMask);
+                    stamps = [];
+                }
+                else
+                {
+                    stamps = new (ulong Id, ulong Timestamp)[queries.StampIds.Count];
+                    for (var index = 0; index < stamps.Length; index++)
+                    {
+                        stamps[index] = (queries.StampIds[index], values[FixedSlots + index] & _timestampMask);
+                    }
                 }
 
                 _ledger.AddBuffer(values[0] & _timestampMask, values[1] & _timestampMask, stamps);

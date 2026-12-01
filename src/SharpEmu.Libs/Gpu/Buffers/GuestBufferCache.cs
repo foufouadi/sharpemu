@@ -132,13 +132,17 @@ public sealed unsafe partial class GuestBufferCache : IGuestBufferStore, IDispos
 
     public IGuestImageCache? ImageCache { get; set; }
 
-    // An overlaid read gets pending dump values copied in by OverlayGuestPublications instead of waiting.
-    internal enum PublicationAccess { Read, OverlaidRead, Write }
+    // An overlaid read gets pending dump/held-write values copied in by OverlayGuestPublications instead of waiting;
+    // an absorbed write copies completely contained held writes into the GPU buffer before taking GPU ownership.
+    internal enum PublicationAccess { Read, OverlaidRead, Write, AbsorbedWrite }
 
     internal Action<ulong, ulong, PublicationAccess>? CompleteGuestPublications { get; set; }
 
     // Arguments: buffer, offset of the guest address in that buffer, guest address, size.
     internal Action<GpuBuffer, ulong, ulong, ulong>? OverlayGuestPublications { get; set; }
+
+    // Arguments: buffer, offset of the guest address in that buffer, guest address, size.
+    internal Action<GpuBuffer, ulong, ulong, ulong>? AbsorbGuestHeldWrites { get; set; }
 
     internal Func<long>? PublicationOrdinal { get; set; }
 
@@ -335,7 +339,7 @@ public sealed unsafe partial class GuestBufferCache : IGuestBufferStore, IDispos
             throw SubmissionScheduler.ReadOnlyViolation("buffer obtain");
         }
 
-        CompleteGuestPublications?.Invoke(guestAddress, size, isWritten ? PublicationAccess.Write : PublicationAccess.OverlaidRead);
+        CompleteGuestPublications?.Invoke(guestAddress, size, isWritten ? PublicationAccess.AbsorbedWrite : PublicationAccess.OverlaidRead);
         if (isWritten && ImageClearTrace.Enabled) ImageCache?.TraceGuestWrite("shader-buffer-write", guestAddress, size, shaderHash: traceShaderHash);
         if (MeshDrawTrace.Active) MeshDrawTrace.Range("buffer-obtain", guestAddress, size, $"written={isWritten} texel={isTexelBuffer} hash=0x{traceShaderHash:X16}", remember: true);
         using var profileScope = RenderPhaseProfile.MeasureDetail(RenderPhaseProfile.Phase.BufferAcquisitionChecks);
@@ -418,6 +422,7 @@ public sealed unsafe partial class GuestBufferCache : IGuestBufferStore, IDispos
         _ = SynchronizeBuffer(buffer, guestAddress, size, isWritten, isTexelBuffer, preserveCpuWriteHotPages: false);
         if (isWritten)
         {
+            AbsorbGuestHeldWrites?.Invoke(buffer, buffer.Offset(guestAddress), guestAddress, size);
             buffer.NoteGpuWrite(buffer.Offset(guestAddress), size);
             if (Diagnostics.DccWriterTrace.Enabled)
             {
@@ -1722,7 +1727,7 @@ public sealed unsafe partial class GuestBufferCache : IGuestBufferStore, IDispos
         }
     }
 
-    private readonly record struct CleanSync(ulong Address, ulong Size, long Serial, long Epoch, ulong Tick);
+    private readonly record struct CleanSync(ulong Address, ulong Size, long Serial, long Epoch, ulong Tick, long Publications);
     private CleanSync[]? _cleanSyncs;
 
     public void SynchronizeBuffersInRange(ulong guestAddress, ulong size)
@@ -1739,7 +1744,7 @@ public sealed unsafe partial class GuestBufferCache : IGuestBufferStore, IDispos
         {
             _cleanSyncs ??= new CleanSync[64];
             slot = (int)(((guestAddress >> 4) ^ (guestAddress >> 12) ^ size) & 63);
-            proof = new CleanSync(guestAddress, size, RegistrationSerial, _tracker.CpuDirtyEpoch, _retirementPolicy.CurrentTick);
+            proof = new CleanSync(guestAddress, size, RegistrationSerial, _tracker.CpuDirtyEpoch, _retirementPolicy.CurrentTick, PublicationOrdinal?.Invoke() ?? 0);
             if (_cleanSyncs[slot] == proof)
             {
                 return;
@@ -1770,6 +1775,7 @@ public sealed unsafe partial class GuestBufferCache : IGuestBufferStore, IDispos
                     remember = false;
                     _ = SynchronizeBuffer(buffer, start, finish - start, false, false, preserveCpuWriteHotPages: false);
                 }
+                OverlayGuestPublications?.Invoke(buffer, buffer.Offset(start), start, finish - start);
             }
         }
         if (remember) _cleanSyncs![slot] = proof;
@@ -2777,18 +2783,64 @@ public sealed unsafe partial class GuestBufferCache : IGuestBufferStore, IDispos
         CompleteRetirementAfterSubmittedWork(bufferIdentifier);
     }
 
-    private void WriteDataBuffer(GpuBuffer buffer, ulong address, ReadOnlySpan<byte> source)
+    internal void WriteOverlayBytes(GpuBuffer target, ulong targetOffset, ReadOnlySpan<byte> source)
     {
         var staging = _stageCapacity.Request((ulong)source.Length);
+        var vk = _device.Vk;
+        var sweep = _inDeviceAddressSweep || _uploadBatchDepth != 0;
+        var mapped = target.IsMapped;
         while (!source.IsEmpty)
         {
             var chunk = (int)Math.Min((ulong)source.Length, staging.Size);
             var offset = staging.Copy(source[..chunk], 4);
-            buffer.CopyFrom(_scheduler.Current, staging, offset, buffer.Offset(address), (ulong)chunk, AccessFlags.HostWriteBit);
+            var command = _scheduler.Current;
+            command.EndRendering();
+            var native = new CommandBuffer(command.TransferHandle);
+            var copy = new BufferCopy(offset, targetOffset, (ulong)chunk);
+            target.NoteGpuWrite(targetOffset, (ulong)chunk);
+            if (mapped) command.NoteMappedMemoryWrite();
+            if (sweep)
+            {
+                OpenSweepBarrier(native, target.Handle.Handle, MemoryMarshal.CreateReadOnlySpan(ref copy, 1));
+                using (RenderPhaseProfile.MeasureDetail(RenderPhaseProfile.Phase.VulkanCommands))
+                {
+                    vk.CmdCopyBuffer(native, staging.Handle, target.Handle, 1, &copy);
+                }
+            }
+            else
+            {
+                var before = new BufferMemoryBarrier2
+                {
+                    SType = StructureType.BufferMemoryBarrier2,
+                    SrcAccessMask = AccessFlags2.MemoryReadBit | AccessFlags2.MemoryWriteBit | AccessFlags2.TransferReadBit | AccessFlags2.TransferWriteBit,
+                    DstAccessMask = AccessFlags2.TransferWriteBit,
+                    SrcQueueFamilyIndex = Vk.QueueFamilyIgnored,
+                    DstQueueFamilyIndex = Vk.QueueFamilyIgnored,
+                    Buffer = target.Handle,
+                    Offset = targetOffset,
+                    Size = (ulong)chunk,
+                };
+                VulkanSynchronization.PipelineBarrier(vk,
+                    native, PipelineStageFlags.AllCommandsBit, PipelineStageFlags.TransferBit, DependencyFlags.ByRegionBit,
+                    0, null, 1, &before, 0, null, BarrierSource.Upload);
+                using (RenderPhaseProfile.MeasureDetail(RenderPhaseProfile.Phase.VulkanCommands))
+                {
+                    vk.CmdCopyBuffer(native, staging.Handle, target.Handle, 1, &copy);
+                }
+                var after = before;
+                after.SrcAccessMask = AccessFlags2.TransferWriteBit;
+                after.DstAccessMask = AccessFlags2.MemoryReadBit | AccessFlags2.MemoryWriteBit;
+                VulkanSynchronization.PipelineBarrier(vk,
+                    native, PipelineStageFlags.TransferBit, PipelineStageFlags.AllCommandsBit, DependencyFlags.ByRegionBit,
+                    0, null, 1, &after, 0, null, BarrierSource.Upload);
+            }
             source = source[chunk..];
-            address += (ulong)chunk;
+            targetOffset += (ulong)chunk;
         }
     }
+
+    private void WriteDataBuffer(GpuBuffer buffer, ulong address, ReadOnlySpan<byte> source) =>
+        WriteOverlayBytes(buffer, buffer.Offset(address), source);
 
     private void Register(ResourceSlotIdentifier bufferIdentifier) => UpdateRegistration(bufferIdentifier, insert: true);
 
@@ -3064,6 +3116,33 @@ public sealed unsafe partial class GuestBufferCache : IGuestBufferStore, IDispos
             }
         }
         Interlocked.Increment(ref _reportedKnownApplied);
+    }
+
+    // A kernel store held behind earlier deferred publications of its queue, over GPU-dirty pages: only the GPU copy
+    // takes it, so the pages stay GPU-owned at CurrentTick and the CPU cannot see the store before those publications.
+    public bool TryWriteKernelBytesToGpuOnly(ulong guestAddress, ReadOnlySpan<byte> data)
+    {
+        if (SubmissionScheduler.ReadOnlyThread)
+        {
+            throw SubmissionScheduler.ReadOnlyViolation("kernel store");
+        }
+
+        var size = (ulong)data.Length;
+        if (guestAddress == 0 || size == 0 || ((guestAddress | size) & 3) != 0 || size > ulong.MaxValue - guestAddress)
+        {
+            return false;
+        }
+
+        CompleteGuestPublications?.Invoke(guestAddress, size, PublicationAccess.AbsorbedWrite);
+        using var managedWriteClaim = ReserveGpuWrite(guestAddress, size);
+        if (RequireImageCache().MayHaveImageBytes(guestAddress, size) && RequireImageCache().QueryRegion(guestAddress, size).ImageBytes)
+        {
+            return false;
+        }
+
+        var (destination, _) = ObtainBuffer(guestAddress, size, isWritten: true);
+        WriteDataBuffer(destination, guestAddress, data);
+        return true;
     }
 
     // A store the command stream computed, over GPU-dirty pages: the GPU copy takes it behind the earlier GPU work
@@ -3670,6 +3749,7 @@ public sealed unsafe partial class GuestBufferCache : IGuestBufferStore, IDispos
     // and before later reads of it.
     private void RecordUpload(GpuBuffer buffer, GpuBuffer source, Span<BufferCopy> regions, ulong guestAddress, ulong size, ulong totalSize)
     {
+        buffer.NoteCpuUpload();
         foreach (var copy in regions)
         {
             buffer.NoteGpuWrite(copy.DstOffset, copy.Size);

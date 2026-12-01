@@ -15,13 +15,16 @@ internal sealed unsafe class VulkanCommandPool : IGpuCommandBufferSource, IDispo
     private readonly CommandPool _pool;
     private readonly VulkanCommandProfile? _profile;
     private readonly VirtualGpuClock? _clock;
+    private readonly bool _supportsClockStamps;
 
-    public VulkanCommandPool(Vk vk, Device device, uint queueFamilyIndex, VulkanCommandProfile? profile, VirtualGpuClock? clock = null)
+    public VulkanCommandPool(Vk vk, Device device, uint queueFamilyIndex, VulkanCommandProfile? profile,
+        VirtualGpuClock? clock = null, bool supportsClockStamps = true)
     {
         _vk = vk;
         _device = device;
         _profile = profile;
         _clock = clock;
+        _supportsClockStamps = supportsClockStamps;
         var poolInfo = new CommandPoolCreateInfo
         {
             SType = StructureType.CommandPoolCreateInfo,
@@ -72,7 +75,7 @@ internal sealed unsafe class VulkanCommandPool : IGpuCommandBufferSource, IDispo
         };
         VulkanTickDevice.RequireSuccess(_vk.BeginCommandBuffer(new CommandBuffer(buffer), &beginInfo), "vkBeginCommandBuffer(scheduler)");
         _profile?.BeginBuffer(new CommandBuffer(buffer));
-        _clock?.BeginBuffer(new CommandBuffer(buffer));
+        _clock?.BeginBuffer(new CommandBuffer(buffer), _supportsClockStamps);
     }
 
     public void EndBuffer(nint buffer, bool hostRead)
@@ -196,7 +199,7 @@ internal sealed unsafe class VulkanTickDevice : IGpuTickDevice
 
     public IGpuCommandBufferSource CreateBufferSource()
     {
-        var pool = new VulkanCommandPool(_vk, _device, _queueFamilyIndex, null, _clock);
+        var pool = new VulkanCommandPool(_vk, _device, _queueFamilyIndex, null, _clock, supportsClockStamps: false);
         lock (_pools)
         {
             _pools.Add(pool);

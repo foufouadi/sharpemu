@@ -37,6 +37,8 @@ public sealed class ResolveReadLog
     // The GPU-modified version of the buffer cache when the reads began.
     public long Version;
     public long Publications;
+    public long PublishOrdinal;
+    public long Sequence;
 
     public void Add(ulong address, ReadOnlySpan<byte> bytes) => Add(address, bytes, clean: false);
 
@@ -113,6 +115,8 @@ public sealed class ResolveReadLog
         _byteCount = source._byteCount;
         Version = source.Version;
         Publications = source.Publications;
+        PublishOrdinal = source.PublishOrdinal;
+        Sequence = source.Sequence;
     }
 
     // A worker template can have a large high-water mark while this draw uses only a few reads.

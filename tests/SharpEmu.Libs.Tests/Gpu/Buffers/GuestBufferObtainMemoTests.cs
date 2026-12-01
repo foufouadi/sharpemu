@@ -159,9 +159,11 @@ public sealed class GuestBufferObtainMemoTests(HeadlessVulkanFixture fixture) : 
         var publications = presenter.GetField<PendingGuestPublications>("_guestPublications");
         var address = presenter.Harness.MapBacked(0x40000, ReadWrite);
         var complete = presenter.Instance.GetType().GetMethod("CompleteOverlappingPublications", PresenterUnderTest.InstanceMembers)!
-            .CreateDelegate<Action<ulong, ulong, bool, bool>>(presenter.Instance);
-        cache.CompleteGuestPublications = (a, s, access) => complete(a, s, access == GuestBufferCache.PublicationAccess.Write,
-            access == GuestBufferCache.PublicationAccess.OverlaidRead);
+            .CreateDelegate<Action<ulong, ulong, bool, bool, bool>>(presenter.Instance);
+        cache.CompleteGuestPublications = (a, s, access) => complete(a, s,
+            access is GuestBufferCache.PublicationAccess.Write or GuestBufferCache.PublicationAccess.AbsorbedWrite,
+            access == GuestBufferCache.PublicationAccess.OverlaidRead,
+            access == GuestBufferCache.PublicationAccess.AbsorbedWrite);
         cache.OverlayGuestPublications = presenter.Instance.GetType().GetMethod("OverlayPendingDumps", PresenterUnderTest.InstanceMembers)!
             .CreateDelegate<Action<GpuBuffer, ulong, ulong, ulong>>(presenter.Instance);
         presenter.Run(() =>

@@ -516,6 +516,50 @@ public sealed class AsyncFlipTests(HeadlessVulkanFixture fixture) : IClassFixtur
         Assert.True(stream.Host.IsFlipDone(stream.Handle, -1));
     }
 
+    // A clock release or non-interrupt label right after a flip must not stall the command parser on the flip's
+    // render capture; it queues behind the flip entry and publishes cleanly regardless of whether the predecessor retires.
+    [Theory]
+    [InlineData(false, false)]
+    [InlineData(true, false)]
+    [InlineData(false, true)]
+    [InlineData(true, true)]
+    public void ClockAndNonSignalLabelsAfterFlipDoNotStallParser(bool retireBefore, bool clockWrite)
+    {
+        if (!GatePrerequisites.Ready(fixture.Vulkan)) return;
+        using var stream = new FlipStream(fixture.Vulkan!);
+        var memory = stream.Presenter.Harness;
+        var label = memory.MapBacked(0x10000, GuestPageProtection.Read | GuestPageProtection.Write);
+        var orderedTarget = label + 0x80;
+        var publications = stream.Presenter.GetField<PendingGuestPublications>("_guestPublications");
+        var older = publications.AddOrdering(0);
+        publications.Register(older, memory.Scheduler.CurrentTick);
+        if (!retireBefore)
+            stream.Presenter.SetField("FlipCaptureStartedForTest", (Action)(() => publications.Publish(older, static () => { })));
+        var passedFollowUp = false;
+        stream.Run(() =>
+        {
+            stream.Interpreter.SetFlip(new(stream.Handle, -1, 0, 8));
+            stream.Interpreter.SubmitFlip();
+            var next = clockWrite
+                ? new EndOfPipeWrite(EndOfPipeWriteKind.ClockWrite, 1, label, 0x123456789ABCDEF0UL, ClockAtCompletion: true)
+                : new EndOfPipeWrite(EndOfPipeWriteKind.Write32, 1, label, 23);
+            Assert.True(stream.Host.TryDeferEndOfPipe(0, next));
+            Assert.True(stream.Host.TryDeferOrderedWrite(0, orderedTarget, BitConverter.GetBytes(0xCAFEBABEu)));
+            passedFollowUp = true;
+            stream.Host.Flush();
+        }, waiting =>
+        {
+            Assert.False(waiting);
+            Assert.True(passedFollowUp);
+            if (retireBefore) publications.Publish(older, static () => { });
+        });
+        if (clockWrite) Assert.NotEqual(0UL, BitConverter.ToUInt64(memory.Read(label, 8)));
+        else Assert.Equal(23u, BitConverter.ToUInt32(memory.Read(label, 4)));
+        Assert.Equal(0xCAFEBABEu, BitConverter.ToUInt32(memory.Read(orderedTarget, 4)));
+        Assert.Equal(0, publications.Count);
+        Assert.True(stream.Host.IsFlipDone(stream.Handle, -1));
+    }
+
     [Fact]
     public async Task ParserPassesTheFrameBoundaryWhileGuestWaitsForCapture()
     {

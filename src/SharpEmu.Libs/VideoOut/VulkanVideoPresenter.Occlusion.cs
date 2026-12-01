@@ -36,25 +36,29 @@ internal static unsafe partial class VulkanVideoPresenter
             return _occlusionQueries = queries;
         }
 
-        internal bool HasOverlappingPublications(ulong address, ulong size, bool includeLabels) =>
-            _guestPublications.HasOverlap(address, size, includeLabels);
+        internal bool HasOverlappingPublications(ulong address, ulong size, bool includeLabels, bool skipGpuSlots = false,
+            bool skipContainedHeldWrites = false, bool includeUnregistered = true) =>
+            _guestPublications.HasOverlap(address, size, includeLabels, skipGpuSlots, skipContainedHeldWrites, includeUnregistered);
 
-        internal void CompleteOverlappingPublications(ulong address, ulong size, bool includeLabels = true, bool skipGpuSlots = false)
+        internal void CompleteOverlappingPublications(ulong address, ulong size, bool includeLabels = true, bool skipGpuSlots = false,
+            bool skipContainedHeldWrites = false)
         {
             if (OnCommandThread)
             {
-                if (!_guestPublications.HasOverlap(address, size, includeLabels, skipGpuSlots)) return;
-                CompletePublicationsOnRenderThread(address, size, includeLabels, skipGpuSlots);
+                if (!_guestPublications.HasOverlap(address, size, includeLabels, skipGpuSlots, skipContainedHeldWrites)) return;
+                CompletePublicationsOnRenderThread(address, size, includeLabels, skipGpuSlots, skipContainedHeldWrites);
                 return;
             }
-            var tick = _guestPublications.OverlapTick(address, size, includeLabels, skipGpuSlots);
+            var tick = _guestPublications.OverlapTick(address, size, includeLabels, skipGpuSlots, skipContainedHeldWrites);
             if (tick == 0) return;
             _scheduler.Wait(tick);
             _scheduler.RunCompletedOperations();
         }
 
-        private void CompletePublicationsOnRenderThread(ulong address, ulong size, bool includeLabels, bool skipGpuSlots) =>
-            _commandThread!.Run(() => CompleteOverlappingPublications(address, size, includeLabels, skipGpuSlots), nameof(CompleteOverlappingPublications));
+        private void CompletePublicationsOnRenderThread(ulong address, ulong size, bool includeLabels, bool skipGpuSlots,
+            bool skipContainedHeldWrites) =>
+            _commandThread!.Run(() => CompleteOverlappingPublications(address, size, includeLabels, skipGpuSlots, skipContainedHeldWrites),
+                nameof(CompleteOverlappingPublications));
 
         public bool TryReadOcclusionCounter(int queueId, out ulong value)
         {
@@ -98,11 +102,7 @@ internal static unsafe partial class VulkanVideoPresenter
         {
             if (!_supportsPreciseOcclusion) return false;
             if (instanceMask == 0) return true;
-            if (_guestPublications.Count >= 1024)
-            {
-                if (OnCommandThread) _commandThread!.Run(() => _scheduler.Finish());
-                else _scheduler.Finish();
-            }
+            DrainPublicationBacklog();
             var size = (ulong)System.Numerics.BitOperations.Log2(instanceMask) * strideBytes + sizeof(ulong);
             var publication = _guestPublications.Add(queueId, address, size);
             try
@@ -177,15 +177,39 @@ internal static unsafe partial class VulkanVideoPresenter
             }
         }
 
-        // A GPU read after a dump gets the GPU-computed value in stream order; guest memory gets it later.
+        // A GPU read after a dump or held command write gets the newer value in stream order; guest memory gets it later.
         private void OverlayPendingDumps(GpuBuffer target, ulong targetOffset, ulong address, ulong size)
         {
             var dumps = _guestPublications.PendingDumps;
-            if (dumps.Length == 0 || _occlusionQueries is not { HasGpuResults: true } queries) return;
+            if (dumps.Length == 0 || !_guestPublications.MayOverlap(address, size)) return;
+            var queries = _occlusionQueries is { HasGpuResults: true } active ? active : null;
             Span<BufferCopy> regions = stackalloc BufferCopy[24];
             foreach (var dump in dumps)
             {
-                if (dump.GpuSlot < 0 || address >= dump.Address + dump.Size || dump.Address >= address + size) continue;
+                if (address >= dump.Address + dump.Size || dump.Address >= address + size) continue;
+                if (dump.HeldWrite)
+                {
+                    if (!dump.Registered || dump.SupersededByGpu || dump.Payload is not { } payload) continue;
+                    var persistent = target.CacheIdentifier.IsValid;
+                    if (persistent && target.CpuAddress <= dump.Address &&
+                        dump.Address + dump.Size <= target.CpuAddress + target.Size)
+                    {
+                        if (ReferenceEquals(dump.AppliedTarget, target) && dump.AppliedUploadEpoch == target.CpuUploadEpoch)
+                        {
+                            continue;
+                        }
+                        _bufferCache.WriteOverlayBytes(target, target.Offset(dump.Address), payload.AsSpan(0, dump.PayloadLength));
+                        dump.AppliedTarget = target;
+                        dump.AppliedUploadEpoch = target.CpuUploadEpoch;
+                        continue;
+                    }
+                    var first = Math.Max(dump.Address, address);
+                    var end = Math.Min(dump.Address + dump.Size, address + size);
+                    _bufferCache.WriteOverlayBytes(target, targetOffset + (first - address),
+                        payload.AsSpan((int)(first - dump.Address), (int)(end - first)));
+                    continue;
+                }
+                if (dump.GpuSlot < 0 || queries is null) continue;
                 var count = 0;
                 for (var block = 0; block < 24; block++)
                 {
@@ -198,6 +222,22 @@ internal static unsafe partial class VulkanVideoPresenter
                     regions[count++] = new BufferCopy(source, targetOffset + (first - address), end - first);
                 }
                 if (count != 0) RecordDumpOverlay(queries.DumpValues, target, regions[..count]);
+            }
+        }
+
+        // A GPU write that covers a held command write's range takes over the range in stream order: copy the held
+        // write's bytes into the GPU buffer before the shader runs and skip its later host write into guest memory.
+        private void AbsorbPendingHeldWrites(GpuBuffer target, ulong targetOffset, ulong address, ulong size)
+        {
+            var dumps = _guestPublications.PendingDumps;
+            if (dumps.Length == 0 || !_guestPublications.MayOverlap(address, size)) return;
+            var end = address + size;
+            foreach (var dump in dumps)
+            {
+                if (!dump.HeldWrite || !dump.Registered || dump.SupersededByGpu || dump.Payload is not { } payload) continue;
+                if (dump.Address < address || dump.Address + dump.Size > end) continue;
+                _bufferCache.WriteOverlayBytes(target, targetOffset + (dump.Address - address), payload.AsSpan(0, dump.PayloadLength));
+                _guestPublications.TrySupersedeHeldWrite(dump);
             }
         }
 

@@ -183,6 +183,140 @@ public sealed class PendingGuestPublicationTests
     }
 
     [Fact]
+    public void OverlaidReadsSkipRegisteredHeldWriteWithPayloadAndDeferUnregisteredVisibility()
+    {
+        var pending = new PendingGuestPublications();
+        var held = pending.AddWrite(0, 0x2000, 4, [0x78, 0x56, 0x34, 0x12]);
+
+        // Before the render thread registers a held write, it is not yet in PendingDumps for earlier GPU commands.
+        Assert.DoesNotContain(held, pending.PendingDumps);
+        Assert.True(pending.TryGetClearReadSnapshot(0x2000, 16, out _));
+        // Command-processor reads still see the held write immediately.
+        Assert.True(pending.HasLabelOverlap(0x2000, 4));
+        Assert.True(pending.HasOverlap(0x2000, 4, includeLabels: false));
+
+        var ordinalBeforeRegister = pending.Ordinal;
+        pending.Register(held, 3);
+        Assert.True(pending.Ordinal > ordinalBeforeRegister);
+        Assert.Contains(held, pending.PendingDumps);
+        Assert.False(pending.TryGetClearReadSnapshot(0x2000, 16, out _));
+
+        // Overlaid GPU reads copy the known payload directly instead of stalling on the GPU tick.
+        Assert.Equal(0UL, pending.OverlapTick(0x2000, 0x100, includeLabels: false, skipGpuSlots: true));
+        // Non-overlaid reads still wait for the held write to land in guest memory.
+        Assert.Equal(3UL, pending.OverlapTick(0x2000, 0x100, includeLabels: false, skipGpuSlots: false));
+
+        // A held write without a known payload still waits even on overlaid reads.
+        var noPayload = pending.AddWrite(0, 0x3000, 4);
+        pending.Register(noPayload, 4);
+        Assert.Equal(4UL, pending.OverlapTick(0x3000, 0x100, includeLabels: false, skipGpuSlots: true));
+    }
+
+    [Fact]
+    public void AbsorbedWriteSkipsOnlyContainedHeldWritesAndSupersedeClearsRangeWithoutDroppingQueueOrder()
+    {
+        var pending = new PendingGuestPublications();
+        var held = pending.AddWrite(0, 0x2010, 8, [1, 2, 3, 4, 5, 6, 7, 8]);
+        pending.Register(held, 5);
+        var label = pending.AddAfterPending(0, 0x4000, 4, 99)!;
+        pending.Register(label, 6);
+
+        // Contained held write with payload is skipped for AbsorbedWrite; partial overlap or deferred label still waits.
+        Assert.Equal(0UL, pending.OverlapTick(0x2000, 0x100, includeLabels: true, skipContainedHeldWrites: true));
+        Assert.Equal(5UL, pending.OverlapTick(0x2014, 0x100, includeLabels: true, skipContainedHeldWrites: true));
+        Assert.Equal(6UL, pending.OverlapTick(0x4000, 0x100, includeLabels: true, skipContainedHeldWrites: true));
+        Assert.Equal(5UL, pending.OverlapTick(0x2000, 0x100, includeLabels: true, skipContainedHeldWrites: false));
+
+        // Superseding removes the held write from range indices/overlays while keeping queue ordering until Publish.
+        var ordinalBefore = pending.Ordinal;
+        Assert.True(pending.TrySupersedeHeldWrite(held));
+        Assert.False(pending.TrySupersedeHeldWrite(held));
+        Assert.True(pending.Ordinal > ordinalBefore);
+        Assert.DoesNotContain(held, pending.PendingDumps);
+        Assert.False(pending.HasOverlap(0x2000, 0x100));
+        Assert.False(pending.HasLabelOverlap(0x2010, 8));
+        Span<byte> forwarded = stackalloc byte[8];
+        Assert.True(pending.TryOverlayLabels(1, 0x2010, forwarded, out var covered, out _));
+        Assert.Equal(0, covered);
+        Assert.True(pending.HasQueue(0));
+
+        // Publishing both entries drains the queue cleanly without double-deindexing.
+        pending.Publish(held, static () => { });
+        Assert.True(pending.HasQueue(0));
+        pending.Publish(label, static () => { });
+        Assert.False(pending.HasQueue(0));
+        Assert.Equal(0, pending.Count);
+    }
+
+    [Fact]
+    public void TryOverlayHeldWritesRespectsSequenceOrderAndRejectsNonHeldOverlap()
+    {
+        var pending = new PendingGuestPublications();
+        var first = pending.AddWrite(0, 0x2000, 8, [1, 2, 3, 4, 5, 6, 7, 8], streamSequence: 10);
+        pending.Register(first, 1);
+        var second = pending.AddWrite(0, 0x2004, 4, [0xAA, 0xBB, 0xCC, 0xDD], streamSequence: 20);
+        pending.Register(second, 1);
+
+        // Before sequence 15: only first write applies.
+        var dst = new byte[8];
+        Assert.True(pending.TryOverlayHeldWrites(0x2000, dst, beforeSequence: 15, out var overlaid, PendingGuestPublications.UnregisteredHeldWritePolicy.Reject));
+        Assert.True(overlaid);
+        Assert.Equal(new byte[] { 1, 2, 3, 4, 5, 6, 7, 8 }, dst);
+
+        // Before sequence 25: second overwrites the upper 4 bytes in FIFO order.
+        Array.Clear(dst);
+        Assert.True(pending.TryOverlayHeldWrites(0x2000, dst, beforeSequence: 25, out overlaid, PendingGuestPublications.UnregisteredHeldWritePolicy.Reject));
+        Assert.True(overlaid);
+        Assert.Equal(new byte[] { 1, 2, 3, 4, 0xAA, 0xBB, 0xCC, 0xDD }, dst);
+
+        // Unregistered held write is rejected under Reject, ignored under Ignore (render thread), and included under Include.
+        var future = pending.AddWrite(0, 0x2000, 4, [9, 9, 9, 9], streamSequence: 30);
+        Assert.False(pending.TryOverlayHeldWrites(0x2000, dst, beforeSequence: 40, out _, PendingGuestPublications.UnregisteredHeldWritePolicy.Reject));
+        Array.Clear(dst);
+        Assert.True(pending.TryOverlayHeldWrites(0x2000, dst, beforeSequence: 40, out overlaid, PendingGuestPublications.UnregisteredHeldWritePolicy.Ignore));
+        Assert.True(overlaid);
+        Assert.Equal(new byte[] { 1, 2, 3, 4, 0xAA, 0xBB, 0xCC, 0xDD }, dst);
+        Assert.True(pending.TryOverlayHeldWrites(0x2000, dst, beforeSequence: 25, out _, PendingGuestPublications.UnregisteredHeldWritePolicy.Reject));
+        pending.Register(future, 2);
+
+        // A deferred label over the same range is not overlayable by TryOverlayHeldWrites.
+        Assert.False(pending.HasNonHeldWriteOverlap(0x2000, 8));
+        _ = pending.AddAfterPending(0, 0x2000, 4, 0x12345678);
+        Assert.True(pending.HasNonHeldWriteOverlap(0x2000, 8));
+        Assert.False(pending.TryOverlayHeldWrites(0x2000, dst, beforeSequence: long.MaxValue, out _, PendingGuestPublications.UnregisteredHeldWritePolicy.Include));
+    }
+
+    [Fact]
+    public void WorkerReadOrdinalAndFilterIgnorePreVisibleHeldWritesAndTrackNonHeldPages()
+    {
+        var pending = new PendingGuestPublications();
+        Assert.False(pending.MayHaveEverInvalidatedWorkerRead(0x10000, 8));
+
+        // Command-thread pre-visible held writes must not bump WorkerReadOrdinal or saturate the worker-read page filter.
+        var ordinalBefore = pending.WorkerReadOrdinal;
+        var preVisible = pending.AddWrite(0, 0x30000, 0x4000, new byte[0x4000], streamSequence: 5, preVisibleToWorkers: true);
+        pending.Register(preVisible, 1);
+        Assert.Equal(ordinalBefore, pending.WorkerReadOrdinal);
+        Assert.False(pending.MayHaveEverInvalidatedWorkerRead(0x30000, 0x4000));
+        Assert.False(pending.HasNonHeldWriteOverlap(0x30000, 0x4000));
+        pending.Publish(preVisible, static () => { });
+        Assert.Equal(ordinalBefore, pending.WorkerReadOrdinal);
+        Assert.False(pending.MayHaveEverInvalidatedWorkerRead(0x30000, 0x4000));
+
+        // Non-held publications (and non-preVisible writes) bump WorkerReadOrdinal and mark the sticky page filter.
+        var nonHeld = pending.Add(0, 0x10000, 8);
+        pending.Register(nonHeld, 2);
+        Assert.True(pending.WorkerReadOrdinal > ordinalBefore);
+        Assert.True(pending.HasNonHeldWriteOverlap(0x10000, 8));
+        Assert.True(pending.MayHaveEverInvalidatedWorkerRead(0x10000, 8));
+        Assert.False(pending.MayHaveEverInvalidatedWorkerRead(0x20000, 8));
+        pending.Publish(nonHeld, static () => { });
+        Assert.False(pending.HasNonHeldWriteOverlap(0x10000, 8));
+        Assert.True(pending.MayHaveEverInvalidatedWorkerRead(0x10000, 8));
+        Assert.False(pending.MayHaveEverInvalidatedWorkerRead(0x20000, 8));
+    }
+
+    [Fact]
     public void OtherQueueLabelsStayImmediate()
     {
         var runner = new StreamRunner(1);

@@ -61,12 +61,18 @@ internal sealed class PresenterUnderTest : IDisposable
         SetField("_deviceInfo", vulkan.DeviceInfo);
         SetField("_nullDescriptorEnabled", vulkan.SupportsNullDescriptor);
         SetField("_scheduler", Harness.Scheduler);
-        SetField("_guestPublications", new PendingGuestPublications());
+        var publications = new PendingGuestPublications();
+        SetField("_guestPublications", publications);
         Harness.Cache.CompleteGuestPublications = (address, size, access) =>
-            InvokeMethod("CompleteOverlappingPublications", address, size, access == GuestBufferCache.PublicationAccess.Write,
-                access == GuestBufferCache.PublicationAccess.OverlaidRead);
+            InvokeMethod("CompleteOverlappingPublications", address, size,
+                access is GuestBufferCache.PublicationAccess.Write or GuestBufferCache.PublicationAccess.AbsorbedWrite,
+                access == GuestBufferCache.PublicationAccess.OverlaidRead,
+                access == GuestBufferCache.PublicationAccess.AbsorbedWrite);
         Harness.Cache.OverlayGuestPublications = (buffer, offset, address, size) =>
             InvokeMethod("OverlayPendingDumps", buffer, offset, address, size);
+        Harness.Cache.AbsorbGuestHeldWrites = (buffer, offset, address, size) =>
+            InvokeMethod("AbsorbPendingHeldWrites", buffer, offset, address, size);
+        Harness.Cache.PublicationOrdinal = () => publications.Ordinal;
         SetField("_relay", Harness.Worker.Relay);
         SetField("_bufferCache", Harness.Cache);
         SetField("_imageCache", Harness.Images);

@@ -127,22 +127,45 @@ internal static unsafe partial class VulkanVideoPresenter
             return HasPendingOrderDependency(queueId);
         }
 
+        private const int MaxPendingPublications = 4096;
+
+        // Collect completed GPU ticks first; only if the backlog stays full, wait on the oldest registered tick
+        // instead of calling Finish() (which would flush and drain the currently open command buffer).
+        private void DrainPublicationBacklog()
+        {
+            if (_guestPublications.Count < MaxPendingPublications) return;
+            Action drain = () =>
+            {
+                _scheduler.RunCompletedOperations();
+                if (_guestPublications.Count < MaxPendingPublications) return;
+                var oldest = _guestPublications.OldestRegisteredTick();
+                if (oldest != 0)
+                {
+                    _scheduler.Wait(oldest);
+                    _scheduler.RunCompletedOperations();
+                }
+                else
+                {
+                    _scheduler.Finish();
+                }
+            };
+            if (OnCommandThread) _commandThread!.Run(drain, nameof(DrainPublicationBacklog));
+            else drain();
+        }
+
         public bool TryDeferOrderedWrite(int queueId, ulong address, ReadOnlySpan<byte> source)
         {
             if (source.IsEmpty) return false;
-            SettleFlipDecision(queueId);
             if (!HasPendingOrderDependency(queueId)) return false;
-            if (_guestPublications.Count >= 1024)
-            {
-                if (OnCommandThread) _commandThread!.Run(() => _scheduler.Finish());
-                else _scheduler.Finish();
-                if (!HasPendingOrderDependency(queueId)) return false;
-            }
+            DrainPublicationBacklog();
+            if (!HasPendingOrderDependency(queueId)) return false;
             var payload = source.ToArray();
-            var entry = _guestPublications.AddWrite(queueId, address, (ulong)source.Length, payload);
+            var sequence = OnCommandThread ? _commandThread!.CurrentSequence + 1 : long.MinValue;
+            var entry = _guestPublications.AddWrite(queueId, address, (ulong)source.Length, payload, payload.Length,
+                pooledPayload: false, streamSequence: sequence, preVisibleToWorkers: OnCommandThread);
             try
             {
-                if (OnCommandThread) _commandThread!.Post(() => RecordDeferredWrite(entry, payload));
+                if (OnCommandThread) _commandThread!.PostBetweenSegments(() => RecordDeferredWrite(entry, payload));
                 else RecordDeferredWrite(entry, payload);
             }
             catch (Exception exception)
@@ -155,16 +178,35 @@ internal static unsafe partial class VulkanVideoPresenter
 
         // Queued after earlier publications of this queue (and any ordering entry after a foreign label),
         // so the scheduler publishes it strictly in stream order.
-        private void RecordDeferredWrite(PendingGuestPublications.Entry entry, byte[] payload)
+        private void RecordDeferredWrite(PendingGuestPublications.Entry entry, byte[] payload) =>
+            RecordDeferredWriteCore(entry, payload, payload.Length, pooled: false, kernel: false);
+
+        private void RecordDeferredKernelWrite(PendingGuestPublications.Entry entry, byte[] payload, int length, bool pooled) =>
+            RecordDeferredWriteCore(entry, payload, length, pooled, kernel: true);
+
+        private void RecordDeferredWriteCore(PendingGuestPublications.Entry entry, byte[] payload, int length, bool pooled, bool kernel)
         {
             try
             {
                 var dependency = _guestPublications.PredecessorTick(entry);
-                Action publication = () => PublishGuestEntry(entry, () =>
+                Action publication = () =>
                 {
-                    if (!_guestMemory.TryWrite(entry.Address, payload))
-                        throw SubmissionScheduler.Fatal($"Cannot publish a held-back command write: address=0x{entry.Address:X16}.");
-                });
+                    try
+                    {
+                        PublishGuestEntry(entry, () =>
+                        {
+                            if (entry.SupersededByGpu) return;
+                            var span = payload.AsSpan(0, length);
+                            if (kernel && TryApplyKernelWriteOverGpuBytes(entry.Address, span)) return;
+                            if (!_guestMemory.TryWrite(entry.Address, span))
+                                throw SubmissionScheduler.Fatal($"Cannot publish a held-back command write: address=0x{entry.Address:X16}.");
+                        });
+                    }
+                    finally
+                    {
+                        if (pooled) StoreBufferPool.Shared.Return(payload);
+                    }
+                };
                 ulong tick;
                 if (_signalBatch is { } open && open.Queue == entry.Queue &&
                     _scheduler.IsLastQueuedPublication(open.Sequence, dependency, open.Tick) && open.TryAdd(publication))
@@ -183,6 +225,7 @@ internal static unsafe partial class VulkanVideoPresenter
             }
             catch (Exception exception)
             {
+                if (pooled) StoreBufferPool.Shared.Return(payload);
                 FailGuestPublications(exception);
                 throw;
             }
@@ -192,13 +235,12 @@ internal static unsafe partial class VulkanVideoPresenter
         // queue's later signals must not publish first. An ordering entry holds them behind it.
         private void KeepOrderAfterForeignLabel(int queueId, long foreignOrdinal)
         {
-            SettleFlipDecision(queueId);
             // An older pending entry of this queue can publish before the foreign label, so it is not enough.
             if (_guestPublications.QueueFollows(queueId, foreignOrdinal)) return;
             var entry = _guestPublications.AddOrdering(queueId);
             try
             {
-                if (OnCommandThread) _commandThread!.Post(() => RecordOrderingEntry(entry));
+                if (OnCommandThread) _commandThread!.PostBetweenSegments(() => RecordOrderingEntry(entry));
                 else RecordOrderingEntry(entry);
             }
             catch (Exception exception)
@@ -226,9 +268,21 @@ internal static unsafe partial class VulkanVideoPresenter
             }
         }
 
+        private static bool IsDeferredEndOfPipeSignal(EndOfPipeWriteKind kind) =>
+            kind is EndOfPipeWriteKind.InterruptOnly or EndOfPipeWriteKind.Interrupt32 or
+                EndOfPipeWriteKind.Interrupt64 or EndOfPipeWriteKind.InterruptWriteBack32 or
+                EndOfPipeWriteKind.InterruptWriteBack64 or EndOfPipeWriteKind.Flip or
+                EndOfPipeWriteKind.FlipWithWrite32 or EndOfPipeWriteKind.FlipWithInterruptWriteBack32;
+
+        private static readonly bool DeferClockWrites = !string.Equals(
+            Environment.GetEnvironmentVariable("SHARPEMU_VIRTUAL_GPU_CLOCK"), "0", StringComparison.Ordinal);
+
         public bool TryDeferEndOfPipe(int queueId, in EndOfPipeWrite write)
         {
-            SettleFlipDecision(queueId);
+            var requireCompletion = write.WaitForGpu || (write.SamplesClockAtCompletion && DeferClockWrites);
+            var hasSignal = IsDeferredEndOfPipeSignal(write.Kind);
+            if (!requireCompletion && hasSignal && !HasPendingEntryAfterFlip(queueId))
+                SettleFlipDecision(queueId);
             var size = write.Kind switch
             {
                 EndOfPipeWriteKind.InterruptOnly or EndOfPipeWriteKind.Flip => 0UL,
@@ -242,19 +296,21 @@ internal static unsafe partial class VulkanVideoPresenter
             };
             if (size != 0 && write.Destination == 0)
                 throw SubmissionScheduler.Fatal("Cannot defer a label at address zero.");
-            if (_guestPublications.Count >= 1024)
-            {
-                if (OnCommandThread) _commandThread!.Run(() => _scheduler.Finish());
-                else _scheduler.Finish();
-            }
+            DrainPublicationBacklog();
             // A clock is only right once the GPU reached it, so even an idle queue defers it.
-            var entry = _guestPublications.AddAfterPending(queueId, write.Destination, size, write.Value,
-                write.WaitForGpu || write.SamplesClockAtCompletion);
+            var entry = _guestPublications.AddAfterPending(queueId, write.Destination, size, write.Value, requireCompletion);
             if (entry is null) return false;
             var captured = write;
             try
             {
-                if (OnCommandThread) _commandThread!.Post(() => RecordDeferredSignal(entry, captured));
+                if (OnCommandThread)
+                {
+                    Action record = () => RecordDeferredSignal(entry, captured);
+                    if (captured.Landing is null && !hasSignal)
+                        _commandThread!.PostBetweenSegments(record);
+                    else
+                        _commandThread!.Post(record);
+                }
                 else RecordDeferredSignal(entry, captured);
             }
             catch (Exception exception)

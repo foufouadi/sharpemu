@@ -528,19 +528,60 @@ public sealed class DeferredSignalPublicationTests
     }
 
     [Fact]
-    public void KernelWriteStreamRefusesWhileQueueHasPendingPublications()
+    public void KernelWriteStreamTracksPendingQueueAndDefersOrderedWrites()
     {
         using var harness = new DeferredSignalHarness();
         var graphics = harness.Runner;
         var stream = (SharpEmu.Libs.VideoOut.IKernelWriteStream)harness.Presenter;
 
+        Assert.True(stream.DefersOrderedWrites);
         Assert.False(stream.InCrossQueueOrderWindow);
         Assert.Equal(SubmissionProgress.Complete, graphics.Run(ClockLabel(StreamRunner.LabelAddress)));
         Assert.True(stream.InCrossQueueOrderWindow);
 
+        // Deferring a kernel write on the render thread while the clock label is pending keeps guest memory
+        // untouched until the clock publishes, while stream/worker readers immediately see the written bytes.
+        var destination = StreamRunner.LabelAddress + 0x300;
+        var payload = BitConverter.GetBytes(0xCAFEBABEu);
+        var defer = PresenterUnderTest.PresenterType.GetMethod("TryDeferKernelWriteOnRenderThread", PresenterUnderTest.InstanceMembers)!;
+        Assert.True((bool)defer.Invoke(harness.Presenter, [0, destination, payload, payload.Length, false, 42L])!);
+        Assert.Equal(0u, graphics.Host.ReadDword(destination));
+
+        var overlaidBytes = new byte[4];
+        Assert.True(harness.Pending.TryOverlayHeldWrites(destination, overlaidBytes, beforeSequence: 50, out var overlaid, PendingGuestPublications.UnregisteredHeldWritePolicy.Ignore));
+        Assert.True(overlaid);
+        Assert.Equal(0xCAFEBABEu, System.Buffers.Binary.BinaryPrimitives.ReadUInt32LittleEndian(overlaidBytes));
+
         PublishAll(harness);
 
+        Assert.Equal(0xCAFEBABEu, graphics.Host.ReadDword(destination));
         Assert.False(stream.InCrossQueueOrderWindow);
+        Assert.Equal(0, harness.Pending.Count);
+    }
+
+    [Fact]
+    public void DrainingWriteMemoryReadsHeldWriteWithoutCompletingPendingClockTick()
+    {
+        using var harness = new DeferredSignalHarness();
+        var graphics = harness.Runner;
+        var host = (ICommandStreamHost)harness.Presenter;
+        var clock = StreamRunner.LabelAddress;
+        var target = StreamRunner.LabelAddress + 0x300;
+        Assert.Equal(SubmissionProgress.Complete, graphics.Run(ClockLabel(clock)));
+
+        var defer = PresenterUnderTest.PresenterType.GetMethod("TryDeferKernelWriteOnRenderThread", PresenterUnderTest.InstanceMembers)!;
+        var initialBytes = BitConverter.GetBytes(0x11223344u);
+        Assert.True((bool)defer.Invoke(harness.Presenter, [0, target, initialBytes, initialBytes.Length, false, 10L])!);
+
+        // Reading through host.Memory sees the deferred held write while guest RAM stays untouched until publish.
+        var readBack = new byte[4];
+        Assert.True(host.Memory.TryRead(target, readBack));
+        Assert.Equal(initialBytes, readBack);
+        Assert.Equal(0u, graphics.Host.ReadDword(target));
+        Assert.Equal(2, harness.Pending.Count);
+
+        PublishAll(harness);
+        Assert.Equal(0x11223344u, graphics.Host.ReadDword(target));
         Assert.Equal(0, harness.Pending.Count);
     }
 }

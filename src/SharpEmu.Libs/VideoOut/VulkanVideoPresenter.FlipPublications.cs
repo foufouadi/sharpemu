@@ -24,6 +24,10 @@ internal static unsafe partial class VulkanVideoPresenter
         // reads. Label forwarding and queue-order decisions also need its actual disposition.
         private FlipPublicationDecision? _pendingFlipDecision;
 
+        private bool HasPendingEntryAfterFlip(int queueId) =>
+            _pendingFlipDecision is { } pending && pending.Entry.Queue == queueId &&
+            _guestPublications.HasEntryAfter(queueId, pending.Entry);
+
         private void SettleFlipDecision(int queueId, ulong address = 0, ulong size = 0)
         {
             if (_pendingFlipDecision is not { } pending || !OnCommandThread) return;

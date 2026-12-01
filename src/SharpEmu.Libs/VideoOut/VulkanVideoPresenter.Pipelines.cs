@@ -212,8 +212,9 @@ internal static unsafe partial class VulkanVideoPresenter
             using var profile = ResourceMaterializationProfile.Measure(ResourceMaterializationProfile.Phase.GuestRead);
             word = 0;
             CompletePendingPublicationsForResourceRead(address, sizeof(uint));
+            var hasPublication = HasPendingMemoryPublication(address, sizeof(uint));
             var synchronized = false;
-            if (IsCleanReadPage(address, sizeof(uint)))
+            if (!hasPublication && IsCleanReadPage(address, sizeof(uint)))
             {
                 Span<byte> cachedBytes = stackalloc byte[sizeof(uint)];
                 if (TryReadAliasBytes(address, cachedBytes))
@@ -249,16 +250,18 @@ internal static unsafe partial class VulkanVideoPresenter
 
                     synchronized = true;
                 }
-                else
+                else if (!hasPublication)
                 {
                     NoteCleanReadPage(address, sizeof(uint));
                 }
             }
 
             Span<byte> bytes = stackalloc byte[sizeof(uint)];
-            if (!_guestMemory.TryRead(address, bytes))
+            if (!ReadMemoryWithHeldWrites(address, bytes, long.MaxValue, PendingGuestPublications.UnregisteredHeldWritePolicy.Ignore, out _, out var nonHeldOverlap))
             {
-                return false;
+                if (!nonHeldOverlap) return false;
+                CompleteOverlappingPublications(address, sizeof(uint));
+                if (!_guestMemory.TryRead(address, bytes)) return false;
             }
 
             word = System.Buffers.Binary.BinaryPrimitives.ReadUInt32LittleEndian(bytes);
@@ -272,9 +275,11 @@ internal static unsafe partial class VulkanVideoPresenter
 
         // A held-back command write or label lands in guest memory only when its publication runs; a resource
         // read behind it in the command stream must see it, as the command processor's own reads do.
+        // Known-payload held writes are overlaid inline without waiting; only labels, dumps, and payloadless
+        // writes need completion here.
         private bool CompletePendingPublicationsForResourceRead(ulong address, ulong size)
         {
-            if (!HasPendingMemoryPublication(address, size)) return true;
+            if (!_guestPublications.HasNonHeldWriteOverlap(address, size)) return true;
             if (OnResolveWorker)
             {
                 if (ResourceMaterializer.TryRefuseSpeculativeRead()) return false;
@@ -322,8 +327,13 @@ internal static unsafe partial class VulkanVideoPresenter
                 }
 
                 Span<byte> cleanBytes = stackalloc byte[sizeof(uint)];
-                if (!_commandThread!.ReadOverlayBefore(address, cleanBytes, _resolveWorker!.Sequence))
+                if (!_commandThread!.ReadOverlayBefore(address, cleanBytes, _resolveWorker!.Sequence, out _, out var nonHeldWorker))
                 {
+                    if (nonHeldWorker)
+                    {
+                        if (ResourceMaterializer.TryRefuseSpeculativeRead()) return false;
+                        throw new Gpu.GpuCommands.SerialResolveRequiredException("pending publication read");
+                    }
                     return RefuseResourceRead("overlay");
                 }
 
@@ -338,9 +348,17 @@ internal static unsafe partial class VulkanVideoPresenter
             }
 
             Span<byte> bytes = stackalloc byte[sizeof(uint)];
-            if (!(OnCommandThread ? _commandThread!.ReadOverlay(address, bytes) : _guestMemory.TryRead(address, bytes)))
+            var readOk = OnCommandThread
+                ? _commandThread!.ReadOverlay(address, bytes, out _, out var nonHeld)
+                : ReadMemoryWithHeldWrites(address, bytes, long.MaxValue, PendingGuestPublications.UnregisteredHeldWritePolicy.Ignore, out _, out nonHeld);
+            if (!readOk)
             {
-                return false;
+                if (!nonHeld) return false;
+                CompleteOverlappingPublications(address, sizeof(uint));
+                if (!(OnCommandThread ? _commandThread!.ReadOverlay(address, bytes) : _guestMemory.TryRead(address, bytes)))
+                {
+                    return false;
+                }
             }
 
             word = System.Buffers.Binary.BinaryPrimitives.ReadUInt32LittleEndian(bytes);
@@ -386,7 +404,8 @@ internal static unsafe partial class VulkanVideoPresenter
             if (ResourceMaterializer.SpeculativeReadRefused) return false;
             var size = (ulong)destination.Length;
             var worker = _resolveWorker!;
-            if (!scalar && !clean && DirectPageReads && TryGetCleanReadPage(address, size, out var directPage, out _) && directPage == worker.DirectPage &&
+            var hasPublication = HasPendingMemoryPublication(address, size);
+            if (!hasPublication && !scalar && !clean && DirectPageReads && TryGetCleanReadPage(address, size, out var directPage, out _) && directPage == worker.DirectPage &&
                 ReferenceEquals(_guestBacking.BackingAliasSnapshot, worker.DirectSnapshot) && _guestBacking.TryEnterBackingAliasAccess())
             {
                 try
@@ -403,7 +422,7 @@ internal static unsafe partial class VulkanVideoPresenter
             }
 
             if (!CompletePendingPublicationsForResourceRead(address, size)) return false;
-            if (!clean && IsCleanReadPage(address, size) && TryReadAliasBytes(address, destination))
+            if (!hasPublication && !clean && IsCleanReadPage(address, size) && TryReadAliasBytes(address, destination))
             {
                 worker.Reads.Add(address, destination);
                 if (!scalar) RememberDirectPage(worker, address, size);
@@ -439,13 +458,18 @@ internal static unsafe partial class VulkanVideoPresenter
                 return RefuseResourceRead("pending");
             }
 
-            if (!_commandThread!.ReadOverlayBefore(address, destination, worker.Sequence))
+            if (!_commandThread!.ReadOverlayBefore(address, destination, worker.Sequence, out var heldOverlaid, out var nonHeldOverlap))
             {
+                if (nonHeldOverlap)
+                {
+                    if (ResourceMaterializer.TryRefuseSpeculativeRead()) return false;
+                    throw new Gpu.GpuCommands.SerialResolveRequiredException("pending publication read");
+                }
                 return RefuseResourceRead("overlay");
             }
 
             worker.Reads.Add(address, destination, clean);
-            if (!clean)
+            if (!clean && !heldOverlaid && !hasPublication)
             {
                 NoteCleanReadPage(address, size);
             }
@@ -517,7 +541,8 @@ internal static unsafe partial class VulkanVideoPresenter
                 CompletePendingPublicationsForResourceRead(address, size);
             }
 
-            if (!clean && IsCleanReadPage(address, size) && TryReadAliasBytes(address, destination))
+            var hasPublication = HasPendingMemoryPublication(address, size);
+            if (!hasPublication && !clean && IsCleanReadPage(address, size) && TryReadAliasBytes(address, destination))
             {
                 CommandReadCounts[1].Increment();
                 return true;
@@ -550,12 +575,19 @@ internal static unsafe partial class VulkanVideoPresenter
                 return false;
             }
 
-            if (IsPendingOnCommandThread(address, size) || IsGpuOwnedForResidentRead(address, size, clean) || !thread.ReadOverlay(address, destination))
+            if (IsPendingOnCommandThread(address, size) || IsGpuOwnedForResidentRead(address, size, clean))
             {
                 return false;
             }
 
-            if (!clean)
+            if (!thread.ReadOverlay(address, destination, out var heldOverlaid, out var nonHeldOverlap))
+            {
+                if (!nonHeldOverlap || !wait) return false;
+                CompleteOverlappingPublications(address, size);
+                if (!thread.ReadOverlay(address, destination)) return false;
+            }
+
+            if (!clean && !heldOverlaid && !hasPublication)
             {
                 NoteCleanReadPage(address, size);
             }
@@ -565,7 +597,7 @@ internal static unsafe partial class VulkanVideoPresenter
 
         public bool TryPeekResidentGuestBytes(ulong address, Span<byte> destination)
         {
-            if (HasPendingMemoryPublication(address, (ulong)destination.Length))
+            if (_guestPublications.HasNonHeldWriteOverlap(address, (ulong)destination.Length))
             {
                 return false;
             }
@@ -593,7 +625,8 @@ internal static unsafe partial class VulkanVideoPresenter
 
             var size = (ulong)destination.Length;
             CompletePendingPublicationsForResourceRead(address, size);
-            if (clean || !IsCleanReadPage(address, size))
+            var hasPublication = HasPendingMemoryPublication(address, size);
+            if (hasPublication || clean || !IsCleanReadPage(address, size))
             {
                 if (!_guestMemory.CanRead(address, size) ||
                     _bufferCache.HasGpuDirtyBytes(address, size) ||
@@ -602,15 +635,25 @@ internal static unsafe partial class VulkanVideoPresenter
                     return false;
                 }
 
-                NoteCleanReadPage(address, size);
+                if (!hasPublication)
+                {
+                    NoteCleanReadPage(address, size);
+                }
             }
 
-            if (TryReadAliasBytes(address, destination))
+            if (!hasPublication && TryReadAliasBytes(address, destination))
             {
                 return true;
             }
 
-            return _guestMemory.TryRead(address, destination);
+            if (!ReadMemoryWithHeldWrites(address, destination, long.MaxValue, PendingGuestPublications.UnregisteredHeldWritePolicy.Ignore, out _, out var nonHeldOverlap))
+            {
+                if (!nonHeldOverlap) return false;
+                CompleteOverlappingPublications(address, size);
+                return _guestMemory.TryRead(address, destination);
+            }
+
+            return true;
         }
 
         private const ulong CleanReadPageBytes = 0x1000;

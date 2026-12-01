@@ -269,7 +269,9 @@ internal static unsafe partial class VulkanVideoPresenter
             worker.Reads = reads;
             worker.DirectPage = ulong.MaxValue;
             reads.Version = _bufferCache.GpuModifiedVersion;
-            reads.Publications = _guestPublications.Ordinal;
+            reads.Publications = _guestPublications.WorkerReadOrdinal;
+            reads.PublishOrdinal = _guestPublications.PublishOrdinal;
+            reads.Sequence = sequence;
         }
 
         void ICommandStreamHost.BeginStrictWorkerResolve(long sequence, ResolveReadLog reads)
@@ -289,23 +291,28 @@ internal static unsafe partial class VulkanVideoPresenter
 
         bool ICommandStreamHost.ValidateWorkerReads(ResolveReadLog reads)
         {
-            var published = reads.Publications != _guestPublications.Ordinal;
+            var published = reads.Publications != _guestPublications.WorkerReadOrdinal;
             if (!published && reads.Version == _bufferCache.GpuModifiedVersion)
             {
                 return true;
             }
 
+            // A negative Publications sentinel is used by tests to force full byte validation.
+            var trustPublicationFilter = reads.Publications >= 0;
             Span<byte> current = stackalloc byte[256];
+            var thread = _commandThread;
+            var sequence = reads.Sequence != 0 ? reads.Sequence : long.MaxValue;
             for (var index = 0; index < reads.Count; index++)
             {
                 var bytes = reads.Bytes(index, out var address);
                 var size = (ulong)bytes.Length;
-                if (published && HasPendingMemoryPublication(address, size))
+                if (published && _guestPublications.HasNonHeldWriteOverlap(address, size))
                 {
                     return false;
                 }
 
-                if (!published && !_bufferCache.EverGpuWritten(address, size))
+                if ((!published || (trustPublicationFilter && !_guestPublications.MayHaveEverInvalidatedWorkerRead(address, size))) &&
+                    !_bufferCache.EverGpuWritten(address, size))
                 {
                     continue;
                 }
@@ -319,7 +326,11 @@ internal static unsafe partial class VulkanVideoPresenter
                 try
                 {
                     var now = rented is null ? current[..bytes.Length] : rented.AsSpan(0, bytes.Length);
-                    if (!_guestMemory.TryRead(address, now) || !now.SequenceEqual(bytes))
+                    var read = thread is not null && thread.HasPendingStores(address, size)
+                        ? thread.ReadOverlayBefore(address, now, sequence, out _, out var nonHeld, throwOnPendingRange: false) && !nonHeld
+                        : ReadMemoryWithHeldWrites(address, now, sequence, PendingGuestPublications.UnregisteredHeldWritePolicy.Ignore,
+                            out _, out var nonHeldMem) && !nonHeldMem;
+                    if (!read || !now.SequenceEqual(bytes))
                     {
                         return false;
                     }
@@ -350,7 +361,7 @@ internal static unsafe partial class VulkanVideoPresenter
                 // the view the serial rebind reads. The lock-free MayHavePending filters the locked pending-write query. A clean
                 // read is checked again with the command thread's clean test, which also refuses a page a GPU write may own and an
                 // image's GPU-modified bytes: the serial rebind would see that read refused and could take another branch.
-                if (HasPendingMemoryPublication(address, size) || _bufferCache.HasGpuDirtyBytes(address, size) ||
+                if (_guestPublications.HasNonHeldWriteOverlap(address, size) || _bufferCache.HasGpuDirtyBytes(address, size) ||
                     (reads.IsClean(index) && IsGpuOwnedForCleanRead(address, size)) ||
                     (_translation.PendingWrites is { } pending && pending.MayHavePending(address, size) &&
                      pending.HasPendingBetween(address, size, pending.Released, long.MaxValue)) ||
@@ -364,8 +375,9 @@ internal static unsafe partial class VulkanVideoPresenter
                 {
                     var now = rented is null ? current[..bytes.Length] : rented.AsSpan(0, bytes.Length);
                     var read = thread is not null && thread.HasPendingStores(address, size)
-                        ? thread.ReadOverlay(address, now)
-                        : _guestMemory.TryRead(address, now);
+                        ? thread.ReadOverlay(address, now, out _, out var nonHeld) && !nonHeld
+                        : ReadMemoryWithHeldWrites(address, now, long.MaxValue, PendingGuestPublications.UnregisteredHeldWritePolicy.Ignore,
+                            out _, out var nonHeldMem) && !nonHeldMem;
                     if (!read || !now.SequenceEqual(bytes))
                     {
                         return false;
@@ -380,18 +392,55 @@ internal static unsafe partial class VulkanVideoPresenter
             return true;
         }
 
+        // Reads guest memory with known-payload held writes overlaid before beforeSequence; retries if a
+        // concurrent Publish removes an entry mid-read so no published write can be missed.
+        internal bool ReadMemoryWithHeldWrites(ulong address, Span<byte> destination, long beforeSequence,
+            PendingGuestPublications.UnregisteredHeldWritePolicy unregistered, out bool overlaid, out bool nonHeldOverlap)
+        {
+            overlaid = false;
+            nonHeldOverlap = false;
+            if (!_guestPublications.MayOverlap(address, (ulong)destination.Length))
+            {
+                return _guestMemory.TryRead(address, destination);
+            }
+
+            for (var attempt = 0; attempt < 8; attempt++)
+            {
+                var before = _guestPublications.PublishOrdinal;
+                if (!_guestMemory.TryRead(address, destination))
+                {
+                    return false;
+                }
+
+                if (!_guestPublications.TryOverlayHeldWrites(address, destination, beforeSequence, out overlaid, unregistered))
+                {
+                    nonHeldOverlap = true;
+                    return false;
+                }
+
+                if (_guestPublications.PublishOrdinal == before)
+                {
+                    return true;
+                }
+            }
+
+            nonHeldOverlap = true;
+            return false;
+        }
+
         // A read for a draw resolving ahead of the stream: a range earlier GPU work may still write
         // sends the draw to the stream thread; everything else reads with the stores before it applied.
         private bool ReadOnResolveWorker(ulong address, Span<byte> destination)
         {
             var size = (ulong)destination.Length;
-            if (HasPendingMemoryPublication(address, size))
+            if (_guestPublications.HasNonHeldWriteOverlap(address, size))
             {
                 throw new SerialResolveRequiredException("pending publication read");
             }
 
             var worker = _resolveWorker!;
-            if (IsCleanReadPage(address, size) && TryReadAliasBytes(address, destination))
+            var hasPublication = HasPendingMemoryPublication(address, size);
+            if (!hasPublication && IsCleanReadPage(address, size) && TryReadAliasBytes(address, destination))
             {
                 worker.Reads.Add(address, destination);
                 return true;
@@ -418,13 +467,20 @@ internal static unsafe partial class VulkanVideoPresenter
                 throw new SerialResolveRequiredException(PendingReadReason(address, size, worker.Sequence));
             }
 
-            if (!_commandThread!.ReadOverlayBefore(address, destination, worker.Sequence))
+            if (!_commandThread!.ReadOverlayBefore(address, destination, worker.Sequence, out var heldOverlaid, out var nonHeldOverlap))
             {
+                if (nonHeldOverlap)
+                {
+                    throw new SerialResolveRequiredException("pending publication read");
+                }
                 return RefuseOnTicketWorker("overlay");
             }
 
             worker.Reads.Add(address, destination);
-            NoteCleanReadPage(address, size);
+            if (!heldOverlaid && !hasPublication)
+            {
+                NoteCleanReadPage(address, size);
+            }
             return true;
         }
 
@@ -575,11 +631,24 @@ internal static unsafe partial class VulkanVideoPresenter
             {
                 if (presenter.OnResolveWorker)
                     return presenter.ReadOnResolveWorker(virtualAddress, destination);
-                if (presenter.HasPendingMemoryPublication(virtualAddress, (ulong)destination.Length))
-                    presenter.CompleteOverlappingPublications(virtualAddress, (ulong)destination.Length);
-                return presenter.OnCommandThread
-                    ? presenter._commandThread!.ReadOverlay(virtualAddress, destination)
-                    : inner.TryRead(virtualAddress, destination);
+                var size = (ulong)destination.Length;
+                if (presenter._guestPublications.HasNonHeldWriteOverlap(virtualAddress, size))
+                    presenter.CompleteOverlappingPublications(virtualAddress, size);
+                if (presenter.OnCommandThread)
+                {
+                    if (presenter._commandThread!.ReadOverlay(virtualAddress, destination, out _, out var nonHeld))
+                        return true;
+                    if (!nonHeld) return false;
+                    presenter.CompleteOverlappingPublications(virtualAddress, size);
+                    return presenter._commandThread!.ReadOverlay(virtualAddress, destination);
+                }
+
+                if (presenter.ReadMemoryWithHeldWrites(virtualAddress, destination, long.MaxValue,
+                        PendingGuestPublications.UnregisteredHeldWritePolicy.Ignore, out _, out var nonHeldOverlap))
+                    return true;
+                if (!nonHeldOverlap) return false;
+                presenter.CompleteOverlappingPublications(virtualAddress, size);
+                return inner.TryRead(virtualAddress, destination);
             }
 
             public bool TryWrite(ulong virtualAddress, ReadOnlySpan<byte> source)
@@ -662,12 +731,13 @@ internal static unsafe partial class VulkanVideoPresenter
         private bool ReadOnCommandThread(ulong address, Span<byte> destination, RenderReadSource source = RenderReadSource.Memory)
         {
             var size = (ulong)destination.Length;
-            if (HasPendingMemoryPublication(address, size))
+            if (_guestPublications.HasNonHeldWriteOverlap(address, size))
             {
                 return ReadOnRenderThread(address, destination, operand: false, source, publication: true);
             }
 
-            if (IsCleanReadPage(address, size) && TryReadAliasBytes(address, destination))
+            var hasPublication = HasPendingMemoryPublication(address, size);
+            if (!hasPublication && IsCleanReadPage(address, size) && TryReadAliasBytes(address, destination))
             {
                 RenderPhaseProfile.RecordCleanRead(hit: true);
                 return true;
@@ -694,12 +764,19 @@ internal static unsafe partial class VulkanVideoPresenter
                 return ReadOnRenderThread(address, destination, operand: false, source, publication: false);
             }
 
-            if (!thread.ReadOverlay(address, destination))
+            if (!thread.ReadOverlay(address, destination, out var heldOverlaid, out var nonHeldOverlap))
             {
+                if (nonHeldOverlap)
+                {
+                    return ReadOnRenderThread(address, destination, operand: false, source, publication: true);
+                }
                 return false;
             }
 
-            NoteCleanReadPage(address, size);
+            if (!heldOverlaid && !hasPublication)
+            {
+                NoteCleanReadPage(address, size);
+            }
             return true;
         }
 

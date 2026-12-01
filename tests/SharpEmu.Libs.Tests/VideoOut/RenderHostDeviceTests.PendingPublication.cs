@@ -173,4 +173,165 @@ public sealed unsafe partial class RenderHostDeviceTests
         }
         harness.Shutdown();
     }
+
+    // A held command-processor write with a known payload overlays GPU reads (buffer binding and planned device
+    // addresses) and is absorbed by an enclosing GPU write without stalling the scheduler on its tick, while
+    // keeping guest memory untouched until the tick finishes and never clobbering later GPU-written bytes.
+    [Theory]
+    [InlineData(false, false)]
+    [InlineData(false, true)]
+    [InlineData(true, false)]
+    public void HeldWriteWithPayloadOverlaysAndAbsorbsWithoutGpuWait(bool gpuWrite, bool deviceAddress)
+    {
+        if (!Ready()) return;
+        using var presenter = new PresenterUnderTest(_vulkan!);
+        presenter.LoadRenderingCommands();
+        var harness = presenter.Harness;
+        var address = harness.MapBacked(0x10000, ReadWrite) + 0x40;
+        harness.Write(address, BitConverter.GetBytes(0x1111111111111111UL));
+        var payload = BitConverter.GetBytes(0x5566778899AABBCCUL);
+        var program = FixedProgramProvider.EmptyProgram(ShaderStageKind.Compute, 3);
+        var snapshot = new ResourceSnapshot
+        {
+            DeviceAddressRanges = [new DeviceAddressRange(0, address, 32, true, false)],
+        };
+        var previous = GuestGpuMemoryHook.Current;
+        GuestGpuMemoryHook.Attach(harness.Gpu);
+        try
+        {
+            var (buffer, offset, leftAfterObtain) = presenter.Run(() =>
+            {
+                var pending = presenter.GetField<PendingGuestPublications>("_guestPublications");
+                // Queue a held write on the currently open (unsubmitted) tick; waiting on it would force a flush and drain.
+                var entry = pending.AddWrite(0, address, (ulong)payload.Length, payload);
+                pending.Register(entry, harness.Scheduler.CurrentTick);
+                harness.Scheduler.QueueMemoryPublication(() => pending.Publish(entry, () =>
+                {
+                    if (entry.SupersededByGpu) return;
+                    Assert.True(harness.Memory.TryWrite(entry.Address, payload));
+                }), harness.Scheduler.CurrentTick);
+
+                if (deviceAddress)
+                {
+                    using var preparation = presenter.RenderHost.BeginPreparation();
+                    var prepared = presenter.RenderHost.PrepareBindings(new ShaderStageResources(program, snapshot));
+                    presenter.RenderHost.PrepareDeviceAddresses();
+                    presenter.RenderHost.BindResources(prepared);
+                    var found = harness.Cache.GetBuffer(harness.Cache.FindBuffer(address, 32));
+                    return (found, found.Offset(address), pending.Count);
+                }
+
+                var (obtained, obtainedOffset) = harness.Cache.ObtainBuffer(address, 32, isWritten: gpuWrite);
+                var countAfterObtain = pending.Count;
+                if (gpuWrite)
+                {
+                    // Overwrite the upper dword on the GPU while leaving the lower dword from the held write intact.
+                    obtained.Fill(obtainedOffset + 4, 4, 0xCAFEBABEu);
+                }
+                return (obtained, obtainedOffset, countAfterObtain);
+            });
+
+            // The held write stayed pending during ObtainBuffer / BindResources (no synchronous GPU wait).
+            Assert.Equal(1, leftAfterObtain);
+            harness.Finish();
+
+            var gpuValue = BinaryPrimitives.ReadUInt64LittleEndian(harness.ReadBack(buffer, offset, 8));
+            if (gpuWrite)
+            {
+                // The superseded held write skipped host TryWrite on completion; a CPU read synchronizes from the GPU buffer.
+                Assert.True(harness.Cache.TrySynchronizeCpuRead(address, 8));
+            }
+            var guestValue = BinaryPrimitives.ReadUInt64LittleEndian(harness.Read(address, 8));
+            var expected = gpuWrite ? 0xCAFEBABE99AABBCCUL : 0x5566778899AABBCCUL;
+            Assert.Equal(expected, gpuValue);
+            Assert.Equal(expected, guestValue);
+        }
+        finally
+        {
+            GuestGpuMemoryHook.Attach(previous);
+        }
+        harness.Shutdown();
+    }
+
+    // Worker read validation must overlay registered held writes so unrelated or matching held writes
+    // never invalidate resolved draws, while changed bytes or non-held publications still invalidate them.
+    [Fact]
+    public void ValidateWorkerReadsKeepsMatchingHeldWritesValidAndRejectsChangedOrNonHeldOverlaps()
+    {
+        if (!Ready()) return;
+        using var presenter = new PresenterUnderTest(_vulkan!);
+        var harness = presenter.Harness;
+        var baseAddress = harness.MapBacked(0x10000, ReadWrite);
+        var clockAddress = baseAddress + 0x40;
+        var target = baseAddress + 0x100;
+        var unrelated = baseAddress + 0x180;
+        var other = baseAddress + 0x200;
+        var previous = GuestGpuMemoryHook.Current;
+        GuestGpuMemoryHook.Attach(harness.Gpu);
+        try
+        {
+            presenter.Run(() =>
+            {
+                var host = (ICommandStreamHost)presenter.Instance;
+                var pending = presenter.GetField<PendingGuestPublications>("_guestPublications");
+
+                // Register a non-held publication (e.g. a pending clock/dump) on the current tick.
+                var clockEntry = pending.Add(0, clockAddress, 8);
+                pending.Register(clockEntry, harness.Scheduler.CurrentTick);
+                harness.Scheduler.QueueMemoryPublication(() => pending.Publish(clockEntry, static () => { }),
+                    harness.Scheduler.CurrentTick);
+
+                // Register a held write at target before sequence 20.
+                var initialBytes = BitConverter.GetBytes(0x11223344u);
+                var heldEntry = pending.AddWrite(0, target, (ulong)initialBytes.Length, initialBytes, streamSequence: 10L);
+                pending.Register(heldEntry, harness.Scheduler.CurrentTick);
+                harness.Scheduler.QueueMemoryPublication(() => pending.Publish(heldEntry, () =>
+                    Assert.True(harness.Memory.TryWrite(target, initialBytes))), harness.Scheduler.CurrentTick);
+
+                // Worker resolved at sequence 20 seeing initialBytes at target and zeros at unrelated.
+                var reads = new ResolveReadLog();
+                host.BeginWorkerResolve(20L, reads);
+                reads.Add(target, initialBytes);
+                reads.Add(unrelated, new byte[4]);
+                host.EndWorkerResolve();
+
+                // Registering an unrelated held write bumps Ordinal, yet ValidateWorkerReads stays true.
+                var otherBytes = BitConverter.GetBytes(0x55667788u);
+                var otherEntry = pending.AddWrite(0, other, (ulong)otherBytes.Length, otherBytes, streamSequence: 25L);
+                pending.Register(otherEntry, harness.Scheduler.CurrentTick);
+                harness.Scheduler.QueueMemoryPublication(() => pending.Publish(otherEntry, () =>
+                    Assert.True(harness.Memory.TryWrite(other, otherBytes))), harness.Scheduler.CurrentTick);
+
+                Assert.NotEqual(reads.Publications, pending.Ordinal);
+                Assert.True(host.ValidateWorkerReads(reads));
+
+                // A later held write at sequence 15 changing target's bytes invalidates the resolve.
+                var changedBytes = BitConverter.GetBytes(0x99AABBCCu);
+                var changedEntry = pending.AddWrite(0, target, (ulong)changedBytes.Length, changedBytes, streamSequence: 15L);
+                pending.Register(changedEntry, harness.Scheduler.CurrentTick);
+                harness.Scheduler.QueueMemoryPublication(() => pending.Publish(changedEntry, () =>
+                    Assert.True(harness.Memory.TryWrite(target, changedBytes))), harness.Scheduler.CurrentTick);
+                Assert.False(host.ValidateWorkerReads(reads));
+
+                // Overlapping the non-held publication invalidates the resolve.
+                var clockReads = new ResolveReadLog();
+                host.BeginWorkerResolve(30L, clockReads);
+                clockReads.Add(clockAddress, new byte[8]);
+                host.EndWorkerResolve();
+                var bumpEntry = pending.AddWrite(0, other + 0x10, (ulong)otherBytes.Length, otherBytes, streamSequence: 35L);
+                pending.Register(bumpEntry, harness.Scheduler.CurrentTick);
+                harness.Scheduler.QueueMemoryPublication(() => pending.Publish(bumpEntry, static () => { }),
+                    harness.Scheduler.CurrentTick);
+                Assert.False(host.ValidateWorkerReads(clockReads));
+
+                harness.Scheduler.FinishMemoryAccess();
+                Assert.Equal(0, pending.Count);
+            });
+        }
+        finally
+        {
+            GuestGpuMemoryHook.Attach(previous);
+        }
+        harness.Shutdown();
+    }
 }

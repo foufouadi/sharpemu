@@ -787,7 +787,7 @@ internal static unsafe partial class VulkanVideoPresenter
             }
 
             if (!requests.MixedReadsVersions && (requests.ReadsVersion is not { } version ||
-                (version == _bufferCache.GpuModifiedVersion && requests.ReadPublications == _guestPublications.Ordinal &&
+                (version == _bufferCache.GpuModifiedVersion && requests.ReadPublications == _guestPublications.WorkerReadOrdinal &&
                  requests.ReadFrontendVersion == _translation.KnownFrontendImageVersion)))
             {
                 _validateDeferredSkipped.Increment();
@@ -1297,7 +1297,8 @@ internal static unsafe partial class VulkanVideoPresenter
                 throw Serial("buffer range", resumable: true);
             }
 
-            if (_presenter.HasOverlappingPublications(address, size, includeLabels: true))
+            if (_presenter.HasOverlappingPublications(address, size, includeLabels: true,
+                    skipGpuSlots: !isWritten, skipContainedHeldWrites: isWritten, includeUnregistered: false))
             {
                 throw Serial("pending publication", resumable: true);
             }
@@ -1361,13 +1362,13 @@ internal static unsafe partial class VulkanVideoPresenter
             return (buffer, buffer.Offset(address), buffer.Size - buffer.Offset(address));
         }
 
-        private void CompleteOverlappingPublications(ulong address, ulong size, bool includeLabels = true)
+        private void CompleteOverlappingPublications(ulong address, ulong size, bool includeLabels = true, bool skipGpuSlots = false)
         {
             if (!_worker)
             {
-                _presenter.CompleteOverlappingPublications(address, size, includeLabels);
+                _presenter.CompleteOverlappingPublications(address, size, includeLabels, skipGpuSlots);
             }
-            else if (_presenter.HasOverlappingPublications(address, size, includeLabels))
+            else if (_presenter.HasOverlappingPublications(address, size, includeLabels, skipGpuSlots, includeUnregistered: false))
             {
                 throw Serial("pending publication", resumable: true);
             }

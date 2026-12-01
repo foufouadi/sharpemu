@@ -44,10 +44,10 @@ public sealed class ResourcePreparationAllocationTests
         if (pendingWrite) pending.Add(0, 0x10000, 8);
         type.GetField("_guestPublications", PresenterUnderTest.InstanceMembers)!.SetValue(presenter, pending);
         var complete = type.GetMethod("CompleteOverlappingPublications", PresenterUnderTest.InstanceMembers)!
-            .CreateDelegate<Action<ulong, ulong, bool, bool>>(presenter);
-        for (var index = 0; index < 100; index++) complete(0x2000, 16, false, false);
+            .CreateDelegate<Action<ulong, ulong, bool, bool, bool>>(presenter);
+        for (var index = 0; index < 100; index++) complete(0x2000, 16, false, false, false);
         var before = GC.GetAllocatedBytesForCurrentThread();
-        for (var index = 0; index < 10000; index++) complete(0x2000, 16, false, false);
+        for (var index = 0; index < 10000; index++) complete(0x2000, 16, false, false, false);
         Assert.Equal(0, GC.GetAllocatedBytesForCurrentThread() - before);
     }
 }

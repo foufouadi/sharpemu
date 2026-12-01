@@ -346,6 +346,11 @@ public unsafe class GpuBuffer : IDisposable
         return new ReadOnlySpan<byte>(_mapped + offset, checked((int)size));
     }
 
+    // Incremented whenever guest RAM is uploaded into this buffer so cached HeldWrite overlays know to re-apply.
+    internal ulong CpuUploadEpoch { get; private set; }
+
+    internal void NoteCpuUpload() => CpuUploadEpoch++;
+
     public void CopyFrom(
         RecordingBuffer command,
         GpuBuffer source,

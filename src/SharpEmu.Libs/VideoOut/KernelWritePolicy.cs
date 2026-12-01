@@ -13,6 +13,10 @@ internal interface IKernelWriteStream
 
     bool InCrossQueueOrderWindow { get; }
 
+    // True when the host holds posted kernel writes behind earlier deferred publications on the queue instead
+    // of letting them reach guest memory immediately, so an active order window does not refuse them.
+    bool DefersOrderedWrites => false;
+
     bool HasPendingPublication(ulong address, ulong size);
 
     bool HasPendingRange(ulong address, ulong size);
@@ -34,7 +38,7 @@ internal static class KernelWritePolicy
 {
     public static KernelWriteRefusal Check(IKernelWriteStream stream, ulong address, ulong size) =>
         !stream.OnStreamThread ? KernelWriteRefusal.Thread
-        : stream.InCrossQueueOrderWindow ? KernelWriteRefusal.CrossQueue
+        : stream.InCrossQueueOrderWindow && !stream.DefersOrderedWrites ? KernelWriteRefusal.CrossQueue
         : stream.HasPendingPublication(address, size) ? KernelWriteRefusal.Publication
         : stream.HasPendingRange(address, size) ? KernelWriteRefusal.PendingRange
         : stream.HasPendingGpuWrite(address, size) ? KernelWriteRefusal.PendingWrite
