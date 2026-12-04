@@ -8,16 +8,20 @@ namespace SharpEmu.Libs.Np;
 public static class NpWebApi2Exports
 {
     private const int NpWebApi2ErrorInvalidArgument = unchecked((int)0x80553402);
+    private const int NpWebApi2ErrorRequestNotFound = unchecked((int)0x80553406);
+    private const int NpWebApi2ErrorNotSignedIn = unchecked((int)0x80553407);
 
     private static int _initialized;
     private static int _nextLibraryContextHandle;
     private static int _nextPushEventHandle;
     private static int _nextPushEventCallbackHandle;
     private static int _nextUserContextHandle = 1000;
+    private static long _nextRequestId;
     private static readonly object _contextGate = new();
     private static readonly HashSet<int> _libraryContexts = [];
     private static readonly HashSet<int> _userContexts = [];
     private static readonly HashSet<int> _pushEventFilters = [];
+    private static readonly HashSet<long> _requests = [];
 
     public static void ResetRuntimeState()
     {
@@ -26,11 +30,13 @@ public static class NpWebApi2Exports
         Interlocked.Exchange(ref _nextPushEventHandle, 0);
         Interlocked.Exchange(ref _nextPushEventCallbackHandle, 0);
         Interlocked.Exchange(ref _nextUserContextHandle, 1000);
+        Interlocked.Exchange(ref _nextRequestId, 0);
         lock (_contextGate)
         {
             _libraryContexts.Clear();
             _userContexts.Clear();
             _pushEventFilters.Clear();
+            _requests.Clear();
         }
     }
 
@@ -200,6 +206,86 @@ public static class NpWebApi2Exports
         return ctx.SetReturn(0);
     }
 
+    // The user is signed out, as in libSceNpManager, so a request is created locally and fails when it is sent.
+    [SysAbiExport(
+        Nid = "3EI-OSJ65Xc",
+        ExportName = "sceNpWebApi2CreateRequest",
+        Target = Generation.Gen4 | Generation.Gen5,
+        LibraryName = "libSceNpWebApi2")]
+    public static int NpWebApi2CreateRequest(CpuContext ctx)
+    {
+        // userContextId, apiGroup, path, method, contentParameter, request id out.
+        var userContextId = unchecked((int)ctx[CpuRegister.Rdi]);
+        var requestIdAddress = ctx[CpuRegister.R9];
+        if (ctx[CpuRegister.Rsi] == 0 || ctx[CpuRegister.Rdx] == 0 || ctx[CpuRegister.Rcx] == 0 ||
+            requestIdAddress == 0 || !IsValidUserContextId(userContextId))
+        {
+            return ctx.SetReturn(NpWebApi2ErrorInvalidArgument);
+        }
+
+        var requestId = Interlocked.Increment(ref _nextRequestId);
+        if (!ctx.TryWriteUInt64(requestIdAddress, unchecked((ulong)requestId)))
+        {
+            return ctx.SetReturn(OrbisGen2Result.ORBIS_GEN2_ERROR_MEMORY_FAULT);
+        }
+
+        lock (_contextGate)
+        {
+            _requests.Add(requestId);
+        }
+
+        TraceNpWebApi2("create-request", userContextId, unchecked((ulong)requestId));
+        return ctx.SetReturn(0);
+    }
+
+    [SysAbiExport(
+        Nid = "lQOCF84lvzw",
+        ExportName = "sceNpWebApi2SendRequest",
+        Target = Generation.Gen4 | Generation.Gen5,
+        LibraryName = "libSceNpWebApi2")]
+    public static int NpWebApi2SendRequest(CpuContext ctx)
+    {
+        var requestId = unchecked((long)ctx[CpuRegister.Rdi]);
+        lock (_contextGate)
+        {
+            return ctx.SetReturn(_requests.Contains(requestId) ? NpWebApi2ErrorNotSignedIn : NpWebApi2ErrorRequestNotFound);
+        }
+    }
+
+    // A request that was never sent has no response body, so a read returns no bytes.
+    [SysAbiExport(
+        Nid = "OOY9+ObfKec",
+        ExportName = "sceNpWebApi2ReadData",
+        Target = Generation.Gen4 | Generation.Gen5,
+        LibraryName = "libSceNpWebApi2")]
+    public static int NpWebApi2ReadData(CpuContext ctx)
+    {
+        var requestId = unchecked((long)ctx[CpuRegister.Rdi]);
+        if (ctx[CpuRegister.Rsi] == 0 || ctx[CpuRegister.Rdx] == 0)
+        {
+            return ctx.SetReturn(NpWebApi2ErrorInvalidArgument);
+        }
+
+        lock (_contextGate)
+        {
+            return ctx.SetReturn(_requests.Contains(requestId) ? 0 : NpWebApi2ErrorRequestNotFound);
+        }
+    }
+
+    [SysAbiExport(
+        Nid = "vvzWO-DvG1s",
+        ExportName = "sceNpWebApi2DeleteRequest",
+        Target = Generation.Gen4 | Generation.Gen5,
+        LibraryName = "libSceNpWebApi2")]
+    public static int NpWebApi2DeleteRequest(CpuContext ctx)
+    {
+        var requestId = unchecked((long)ctx[CpuRegister.Rdi]);
+        lock (_contextGate)
+        {
+            return ctx.SetReturn(_requests.Remove(requestId) ? 0 : NpWebApi2ErrorRequestNotFound);
+        }
+    }
+
     private static int CreateLibraryContextId()
     {
         var handle = Interlocked.Increment(ref _nextLibraryContextHandle);
@@ -236,6 +322,19 @@ public static class NpWebApi2Exports
         }
     }
 
+    private static bool IsValidUserContextId(int userContextId)
+    {
+        if (Volatile.Read(ref _initialized) == 0)
+        {
+            return false;
+        }
+
+        lock (_contextGate)
+        {
+            return _userContexts.Contains(userContextId);
+        }
+    }
+
     private static void RemoveLibraryContextId(int libraryContextId)
     {
         lock (_contextGate)
@@ -246,6 +345,7 @@ public static class NpWebApi2Exports
                 Interlocked.Exchange(ref _initialized, 0);
                 _userContexts.Clear();
                 _pushEventFilters.Clear();
+                _requests.Clear();
             }
         }
     }
