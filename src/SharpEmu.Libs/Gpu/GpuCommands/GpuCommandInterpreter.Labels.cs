@@ -248,7 +248,7 @@ public sealed partial class GpuCommandInterpreter
                     switch (cacheAction)
                     {
                         case 0x00:
-                            if ((eopEventType == 0x04 && eventIndex == 0x05) || (eopEventType == 0x28 && eventIndex == 0x00))
+                            if ((eopEventType == 0x04 && eventIndex == 0x05) || (eopEventType is 0x14 or 0x28 && eventIndex == 0x00))
                             {
                                 RecordClock(destination, clock, withWriteBack: false, withInterrupt, eventId, interruptContextId);
                                 return;
@@ -256,7 +256,7 @@ public sealed partial class GpuCommandInterpreter
 
                             break;
                         case 0x38:
-                            if ((eopEventType == 0x04 && eventIndex is 0x00 or 0x05) || (eopEventType == 0x28 && eventIndex == 0x00))
+                            if ((eopEventType == 0x04 && eventIndex is 0x00 or 0x05) || (eopEventType is 0x14 or 0x28 && eventIndex == 0x00))
                             {
                                 RecordClock(destination, clock, withWriteBack: true, withInterrupt, eventId, interruptContextId);
                                 return;

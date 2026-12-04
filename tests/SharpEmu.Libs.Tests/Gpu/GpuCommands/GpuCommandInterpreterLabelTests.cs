@@ -121,15 +121,19 @@ public sealed class GpuCommandInterpreterLabelTests
         Assert.Equal(GpuCommandInterpreter.ComputeQueueBase + 2, write.EventId);
     }
 
-    [Fact]
-    public void ClockSource_WritesTheReferenceClock()
+    [Theory]
+    [InlineData(0x04u, 5u, 0x00u, EndOfPipeWriteKind.ClockWrite)]
+    [InlineData(0x14u, 0u, 0x00u, EndOfPipeWriteKind.ClockWrite)]
+    [InlineData(0x14u, 0u, 0x38u, EndOfPipeWriteKind.ClockWriteBack)]
+    [InlineData(0x28u, 0u, 0x00u, EndOfPipeWriteKind.ClockWrite)]
+    public void ClockSource_WritesTheReferenceClock(uint eventType, uint eventIndex, uint cacheAction, EndOfPipeWriteKind expected)
     {
         var runner = new StreamRunner();
 
-        runner.Run(EventWriteEop(0x04, 5, 0x00, 4, 0, Label, 0, 0));
+        runner.Run(EventWriteEop(eventType, eventIndex, cacheAction, 4, 0, Label, 0, 0));
 
         Assert.NotEqual(0UL, runner.Host.ReadQword(Label));
-        Assert.Equal(EndOfPipeWriteKind.ClockWrite, Assert.Single(runner.Host.EndOfPipeWrites).Kind);
+        Assert.Equal(expected, Assert.Single(runner.Host.EndOfPipeWrites).Kind);
     }
 
     [Fact]
