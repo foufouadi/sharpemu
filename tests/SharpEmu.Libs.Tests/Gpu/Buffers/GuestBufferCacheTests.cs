@@ -132,6 +132,21 @@ public sealed class GuestBufferCacheTests : IClassFixture<HeadlessVulkanFixture>
     }
 
     [Fact]
+    public void ImageSourceLargerThanTheStagingRingGetsItsOwnBuffer()
+    {
+        if (!GatePrerequisites.Ready(_vulkan)) return;
+        using var harness = new CacheHarness(_vulkan, backingBytes: 2 * GuestBufferCache.MaximumStagingRingSize);
+        const ulong size = GuestBufferCache.MaximumStagingRingSize + Page;
+        var address = harness.MapBacked(size, ReadWrite);
+        var expected = Pattern(256, 41);
+        harness.Write(address + size - 256, expected);
+        var source = harness.Worker.Run(() => harness.Cache.ObtainBufferForImage(address, size));
+        Assert.True(source.Buffer.Size >= size);
+        Assert.Equal(expected, harness.ReadBack(source.Buffer, source.Offset + size - 256, 256));
+        harness.Shutdown();
+    }
+
+    [Fact]
     public void ImageUploadFailureIdentifiesAHoleBetweenBackedEndpoints()
     {
         if (_vulkan is null) return;
@@ -160,7 +175,7 @@ public sealed class GuestBufferCacheTests : IClassFixture<HeadlessVulkanFixture>
         using var harness = new CacheHarness(_vulkan);
         using var fatal = new FatalScope();
         var address = harness.MapBacked(0x10000, ReadWrite);
-        const ulong size = 512UL * 1024 * 1024 + 1;
+        const ulong size = (ulong)int.MaxValue + 1;
         harness.Worker.Run(() =>
         {
             var failure = Assert.Throws<SchedulerFatalException>(() =>
