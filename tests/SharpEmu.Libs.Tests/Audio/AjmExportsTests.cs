@@ -923,7 +923,77 @@ public sealed class AjmExportsTests : IDisposable
             Assert.Equal("sceAjmBatchJobSetResampleParameters", resample.Name);
             Assert.True(manager.TryGetExport("JkdNCocpu1M", out var resampleInfo));
             Assert.Equal("sceAjmBatchJobGetResampleInfo", resampleInfo.Name);
+            Assert.True(manager.TryGetExport("uSrXaxT+oPQ", out var codecInfo));
+            Assert.Equal("sceAjmBatchJobGetCodecInfo", codecInfo.Name);
         }
+    }
+
+    [Fact]
+    public void BatchJobGetCodecInfo_WritesSidebandResultAndFormat()
+    {
+        const ulong parameters = MemoryBase + 0x700;
+        const ulong sidebandAddress = MemoryBase + 0x780;
+        const ulong initResultAddress = MemoryBase + 0x7A0;
+        byte[] configBytes = [0xFE, 0x74, 0x0B, 0xF0];
+        var expected = new LibAtrac9.Atrac9Config(configBytes);
+
+        var contextId = Initialize();
+        Assert.Equal(0, RegisterCodec(contextId, AjmExports.Atrac9CodecType));
+        Assert.Equal(0, CreateInstance(contextId, AjmExports.Atrac9CodecType, 0x2, InstanceAddress));
+        var instanceId = ReadUInt32(InstanceAddress);
+
+        InitializeBatch(BatchBufferAddress, 0x200, BatchInfoAddress);
+        Assert.True(_memory.TryWrite(parameters, configBytes));
+        _ctx[CpuRegister.Rdi] = BatchInfoAddress;
+        _ctx[CpuRegister.Rsi] = instanceId;
+        _ctx[CpuRegister.Rdx] = parameters;
+        _ctx[CpuRegister.Rcx] = 4;
+        _ctx[CpuRegister.R8] = initResultAddress;
+        Assert.Equal(0, AjmExports.AjmBatchJobInitialize(_ctx));
+        Assert.Equal(0u, ReadUInt32(initResultAddress));
+
+        var sentinel = Enumerable.Repeat((byte)0xFF, 24).ToArray();
+        Assert.True(_memory.TryWrite(sidebandAddress, sentinel));
+
+        _ctx[CpuRegister.Rdi] = BatchInfoAddress;
+        _ctx[CpuRegister.Rsi] = instanceId;
+        _ctx[CpuRegister.Rdx] = sidebandAddress;
+        _ctx[CpuRegister.Rcx] = 24;
+        // R8 is not an argument of sceAjmBatchJobGetCodecInfo; keep a sentinel to ensure it is not written.
+        WriteUInt64(initResultAddress, 0xDEADBEEFCAFEBABEul);
+        _ctx[CpuRegister.R8] = initResultAddress;
+        Assert.Equal(0, AjmExports.AjmBatchJobGetCodecInfo(_ctx));
+
+        Assert.Equal(0xDEADBEEFCAFEBABEul, ReadUInt64(initResultAddress));
+        Assert.Equal(0u, ReadUInt32(sidebandAddress));
+        Assert.Equal(0u, ReadUInt32(sidebandAddress + 4));
+        Assert.Equal((uint)expected.SuperframeBytes, ReadUInt32(sidebandAddress + 8));
+        Assert.Equal((uint)expected.FramesPerSuperframe, ReadUInt32(sidebandAddress + 12));
+        Assert.Equal((uint)expected.FrameBytes, ReadUInt32(sidebandAddress + 16));
+        Assert.Equal((uint)expected.FrameSamples, ReadUInt32(sidebandAddress + 20));
+    }
+
+    [Fact]
+    public void BatchJobGetCodecInfo_ReportsInvalidInstanceAndRejectsInvalidBatch()
+    {
+        const ulong sidebandAddress = MemoryBase + 0x780;
+
+        _ctx[CpuRegister.Rdi] = 0;
+        _ctx[CpuRegister.Rsi] = 0x4021;
+        _ctx[CpuRegister.Rdx] = sidebandAddress;
+        _ctx[CpuRegister.Rcx] = 24;
+        Assert.Equal(unchecked((int)0x80930005), AjmExports.AjmBatchJobGetCodecInfo(_ctx));
+
+        InitializeBatch(BatchBufferAddress, 48, BatchInfoAddress);
+        _ctx[CpuRegister.Rdi] = BatchInfoAddress;
+        _ctx[CpuRegister.Rsi] = 0x4021;
+        _ctx[CpuRegister.Rdx] = sidebandAddress;
+        _ctx[CpuRegister.Rcx] = 24;
+        Assert.Equal(0, AjmExports.AjmBatchJobGetCodecInfo(_ctx));
+        Assert.Equal(0x00000004u, ReadUInt32(sidebandAddress));
+
+        // Batch is now full (48/48 bytes used).
+        Assert.Equal(unchecked((int)0x80930012), AjmExports.AjmBatchJobGetCodecInfo(_ctx));
     }
 
     public void Dispose()

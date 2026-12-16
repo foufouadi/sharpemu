@@ -1036,6 +1036,69 @@ public static class AjmExports
         return ctx.SetReturn(0);
     }
 
+    /// <summary>
+    /// Enqueues a codec-info query job on a batch and writes
+    /// <c>SceAjmSidebandResult</c> (8 bytes) followed by the codec's info
+    /// block (e.g. 16-byte ATRAC9 superframe/frame geometry or 4-byte Opus
+    /// packet frame count) into the caller's sideband buffer.
+    /// </summary>
+    [SysAbiExport(
+        Nid = "uSrXaxT+oPQ",
+        ExportName = "sceAjmBatchJobGetCodecInfo",
+        Target = Generation.Gen4 | Generation.Gen5,
+        LibraryName = "libSceAjm")]
+    public static int AjmBatchJobGetCodecInfo(CpuContext ctx)
+    {
+        var infoAddress = ctx[CpuRegister.Rdi];
+        var instanceId = unchecked((uint)ctx[CpuRegister.Rsi]);
+        var sidebandAddress = ctx[CpuRegister.Rdx];
+        var sidebandSize = ctx[CpuRegister.Rcx];
+
+        if (infoAddress == 0)
+        {
+            return ctx.SetReturn(OrbisAjmErrorInvalidParameter);
+        }
+
+        if (!TryAppendBatchJob(ctx, infoAddress, AjmJobControlSize))
+        {
+            return ctx.SetReturn(OrbisAjmErrorJobCreation);
+        }
+
+        RunOrDefer(ctx, infoAddress, c =>
+        {
+            var status = Atrac9DecodeState.ResultInvalidParameter;
+            AjmInstanceState? instance = null;
+            if (TryGetInstance(instanceId, out var found))
+            {
+                instance = found;
+                status = 0;
+            }
+
+            if (sidebandAddress != 0 && sidebandSize > 0)
+            {
+                const int maxBytes = AjmSidebandResultBytes + AjmSidebandCodecInfoBytes;
+                var writeBytes = (int)Math.Min(sidebandSize, (ulong)maxBytes);
+                Span<byte> sideband = stackalloc byte[maxBytes];
+                sideband.Clear();
+                BinaryPrimitives.WriteInt32LittleEndian(sideband, status);
+                if (instance is not null)
+                {
+                    WriteCodecInfoPayload(sideband[AjmSidebandResultBytes..], instance);
+                }
+
+                _ = c.Memory.TryWrite(sidebandAddress, sideband[..writeBytes]);
+            }
+
+            if (TraceEnabled)
+            {
+                Trace(
+                    $"batch_job_get_codec_info instance=0x{instanceId:X8} " +
+                    $"info=0x{sidebandAddress:X16}+0x{sidebandSize:X} status=0x{status:X8}");
+            }
+        });
+        return ctx.SetReturn(0);
+    }
+
 
     /// <summary>
     /// Decodes one MP3 job into the guest's output buffer. Reported through the
@@ -1740,6 +1803,21 @@ public static class AjmExports
                 BinaryPrimitives.WriteUInt32LittleEndian(codecInfo, instance.Opus.FramesPerPacket);
                 _ = ctx.Memory.TryWrite(address + (ulong)layout.End, codecInfo);
             }
+        }
+    }
+
+    private static void WriteCodecInfoPayload(Span<byte> info, AjmInstanceState instance)
+    {
+        if (instance.Atrac9?.Config is { } config && info.Length >= 16)
+        {
+            BinaryPrimitives.WriteInt32LittleEndian(info, config.SuperframeBytes);
+            BinaryPrimitives.WriteInt32LittleEndian(info[4..], config.FramesPerSuperframe);
+            BinaryPrimitives.WriteInt32LittleEndian(info[8..], config.FrameBytes);
+            BinaryPrimitives.WriteInt32LittleEndian(info[12..], config.FrameSamples);
+        }
+        else if (instance.Opus is not null && info.Length >= sizeof(uint))
+        {
+            BinaryPrimitives.WriteUInt32LittleEndian(info, instance.Opus.FramesPerPacket);
         }
     }
 
