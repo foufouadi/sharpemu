@@ -61,6 +61,7 @@ public sealed partial class ShaderResourcePlan
 
     public bool StableImageBindings { get; private set; }
     internal StableImageDescriptorLimits ImageLimits { get; private set; }
+    internal bool FixedDenseStorageTables { get; private set; }
 
     internal RawReadPrefetchPlan? RawReadPrefetch { get; set; }
     private readonly object _compileGate = new();
@@ -204,7 +205,7 @@ public sealed partial class ShaderResourcePlan
     public HeapRecordSource HeapRecordSourceOf(HeapRecordAccess record)
     {
         var heap = DescriptorSources[(int)record.Source].Heap!;
-        return new HeapRecordSource(heap.HeapSource, record.Sampler, heap.Immediate, heap.R128);
+        return new HeapRecordSource(heap.HeapSource, record.Sampler, heap.Immediate, heap.R128, heap.PointeeOffset);
     }
 
     // That view's number among HeapRecordSources.
@@ -413,6 +414,7 @@ public sealed partial class ShaderResourcePlan
         plan.WrittenRangeSlotByHandle = writtenSlots;
         plan.StableImageBindings = stableImageLimits.Fits(plan);
         plan.ImageLimits = stableImageLimits;
+        plan.FixedDenseStorageTables = stableImageLimits.FitsDenseStorageTables(plan);
         return plan;
     }
 

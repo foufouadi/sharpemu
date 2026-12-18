@@ -760,10 +760,17 @@ public sealed partial class GuestImageCache
             // every level both hold in the same place, as a compressor's view of a texture's blocks is. Otherwise the memory
             // now holds another resource: a texture's level 0 lies after its smaller levels, where a one-level image has its
             // own bytes. The image is neither viewed in the other format nor copied across, as a layout mismatch is not.
+            // A view of one level and layer that starts where the image does is a view of that subresource (the first layer of a
+            // one-level array), as a view of any later one is.
             if (requested.IsBlock != cachedInfo.IsBlock &&
                 (requested.TileMode != cachedInfo.TileMode ||
                  !SameMipLayout(requested, cachedInfo, (int)Math.Min(requested.Resources.Levels, cachedInfo.Resources.Levels))))
             {
+                if (requested.FindMatchingMipLevel(cachedInfo) is var viewMip and >= 0)
+                {
+                    return new OverlapResolution(cachedImageIdentifier, viewMip, requested.FindMatchingArraySlice(cachedInfo, viewMip));
+                }
+
                 if (safeToDelete)
                 {
                     ParkOrReleaseImage(cachedImageIdentifier);
@@ -932,9 +939,11 @@ public sealed partial class GuestImageCache
         return ResourceSlotIdentifier.Invalid;
     }
 
-    // An image of the other dimensional type beside the partner, filled from guest memory like any new image.
-    private ResourceSlotIdentifier InsertDimensionTwin(in ImageDescription description, CachedImage partner)
+    // An image of the other dimensional type beside the partner, filled from guest memory like any new image, or with the
+    // partner's contents when the GPU wrote the partner (guest memory does not hold them).
+    private ResourceSlotIdentifier InsertDimensionTwin(in ImageDescription description, ResourceSlotIdentifier partnerIdentifier)
     {
+        var partner = _slots[partnerIdentifier];
         if (partner.DimensionTwin is { } previous)
         {
             previous.DimensionTwin = null;
@@ -943,7 +952,13 @@ public sealed partial class GuestImageCache
         var twinIdentifier = InsertImage(description);
         var twin = _slots[twinIdentifier];
         twin.Uses = partner.Uses;
-        if (_bufferCache.HasGpuDirtyBytes(twin.Description.Data.Address, twin.Description.Data.Size))
+        if (partner.IsGpuModified || partner.IsBufferModified)
+        {
+            // As GrowImage fills its replacement; the twins are linked after the copy, which dates the twin's contents.
+            PopulateFromGuest(twinIdentifier, ImageRequest.Refresh(description, UploadRole(twin)), "dimension-twin");
+            CopyWholeImage(twinIdentifier, partnerIdentifier);
+        }
+        else if (_bufferCache.HasGpuDirtyBytes(twin.Description.Data.Address, twin.Description.Data.Size))
         {
             twin.MarkBufferModified();
         }

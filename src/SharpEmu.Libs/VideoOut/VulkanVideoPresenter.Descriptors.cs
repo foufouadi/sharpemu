@@ -1416,7 +1416,7 @@ internal static unsafe partial class VulkanVideoPresenter
             {
                 if ((found && !range.Written) || !range.Planned || range.Size == 0 ||
                     range.Base >= PageOwnerTable.AddressSpaceSize || range.Size > PageOwnerTable.AddressSpaceSize - range.Base ||
-                    (!range.Written && !CanReadDeviceAddressRange(range.Base)))
+                    ((!range.Written || _preparation is { GpuCountedDispatch: true }) && !CanReadDeviceAddressRange(range.Base)))
                 {
                     continue;
                 }
@@ -2299,6 +2299,14 @@ internal static unsafe partial class VulkanVideoPresenter
                     continue;
                 }
 
+                // A dispatch of counts only the GPU knows may run no group (the indirect guard zeroes counts past the device's),
+                // so a range that starts unmapped binds nothing, written or not, instead of failing the dispatch before the GPU
+                // decides whether it runs. The page table drops the loads and stores a running shader makes there.
+                if (_preparation is { GpuCountedDispatch: true } && !CanReadDeviceAddressRange(range.Base))
+                {
+                    continue;
+                }
+
                 if (range.Base >= PageOwnerTable.AddressSpaceSize || range.Size > PageOwnerTable.AddressSpaceSize - range.Base)
                 {
                     throw SubmissionScheduler.Fatal($"A device-address range is outside the cache: handle={range.Handle} base=0x{range.Base:X16} size=0x{range.Size:X} hash=0x{program.Hash:X16}.");
@@ -2833,6 +2841,14 @@ internal static unsafe partial class VulkanVideoPresenter
                                         ? throw Serial("device address fallback", resumable: true)
                                         : _bufferCache.DeviceAddressFallbackBuffer;
                                     bufferInfos[bufferIndex++] = new DescriptorBufferInfo { Buffer = fallback.Handle, Offset = 0, Range = fallback.Size };
+                                    break;
+                                }
+                                case DescriptorBindingKind.LocalDataShareSpill:
+                                {
+                                    // Reserved for this dispatch before its bindings (ReserveLocalDataShareSpill).
+                                    var slots = _bufferCache.LocalDataShareSpill ??
+                                        throw SubmissionScheduler.Fatal($"The LDS slots were not reserved: hash=0x{program.Hash:X16}.");
+                                    bufferInfos[bufferIndex++] = new DescriptorBufferInfo { Buffer = slots.Handle, Offset = 0, Range = slots.Size };
                                     break;
                                 }
                                 case DescriptorBindingKind.DeviceAddressPageTable:

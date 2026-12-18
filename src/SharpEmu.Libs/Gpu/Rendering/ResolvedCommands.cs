@@ -264,11 +264,16 @@ internal sealed class ResolvedDispatch
     public ConstantFillCandidate? BoundedFill;
     public BoundedCopyCandidate? BoundedCopy;
     public ComputeImageClear? ImageClear;
+    // The HTile range a masked fill clears the depth of (RenderExecutor.DecodeHtileDepthClear).
+    public (ulong Address, ulong Size)? HtileDepthClear;
     public bool HasStorageWrites;
+    // The guest waits and completion releases the stream passed before this dispatch (RenderExecutor.NoteGuestSync).
+    public long GuestSyncs;
 
     public void Reset()
     {
         Sequence = 0;
+        GuestSyncs = 0;
         Debug = default;
         Skipped = false;
         SubmitId = 0;
@@ -287,6 +292,7 @@ internal sealed class ResolvedDispatch
         BoundedFill = null;
         BoundedCopy = null;
         ImageClear = null;
+        HtileDepthClear = null;
         HasStorageWrites = false;
     }
 }
